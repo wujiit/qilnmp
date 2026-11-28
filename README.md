@@ -4,7 +4,7 @@
 
 **现代化、高性能、轻量级 Linux LNMP 自动化部署与运维套件**
 
-专注于现代生产环境 · 锁定双安全基线 (PHP 8.4 / 8.5) · 零后台常驻进程 · 100% 纯离线构建
+专注于现代生产环境 · 锁定双安全基线 · 零后台常驻进程 · 100% 纯离线构建
 
 [![Release](https://img.shields.io/badge/Release-2.6-blue.svg)](https://github.com/wujiit/qilnmp/releases)
 [![PHP](https://img.shields.io/badge/PHP-8.4.27%20%7C%208.5.12-777BB4.svg?logo=php&logoColor=white)](https://www.php.net)
