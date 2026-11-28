@@ -34,13 +34,19 @@ pushd ${oneinstack_dir} > /dev/null
 . ./include/get_char.sh
 . ./include/openssl.sh
 
+version() {
+  echo "version: 1.1.0"
+  echo "updated date: 2026-11-28"
+}
+
 Show_Help() {
   echo
   echo "Usage: $0  command ...[parameters]....
   --help, -h                  Show this help message
+  --version, -v               Show version info
   --quiet, -q                 quiet operation
   --list, -l                  List Virtualhost
-  --mphp_ver [84~85]          Use another PHP version (PATH: /usr/local/php${mphp_ver})
+  --mphp_ver [84~86]          Use another PHP version (PATH: /usr/local/php${mphp_ver})
   --proxy                     Use proxy
   --add                       Add Virtualhost
   --delete, --del             Delete Virtualhost
@@ -57,7 +63,7 @@ version_ge() {
 }
 
 ARG_NUM=$#
-TEMP=`getopt -o hql --long help,quiet,list,proxy,mphp_ver:,add,delete,del,httponly,selfsigned,letsencrypt,dnsapi -- "$@" 2>/dev/null`
+TEMP=`getopt -o hqvVl --long help,version,quiet,list,proxy,mphp_ver:,add,delete,del,httponly,selfsigned,letsencrypt,dnsapi -- "$@" 2>/dev/null`
 [ $? != 0 ] && echo "${CWARNING}ERROR: unknown argument! ${CEND}" && Show_Help && exit 1
 eval set -- "${TEMP}"
 while :; do
@@ -65,6 +71,9 @@ while :; do
   case "$1" in
     -h|--help)
       Show_Help; exit 0
+      ;;
+    -v|-V|--version)
+      version; exit 0
       ;;
     -q|--quiet)
       quiet_flag=y; shift 1
@@ -74,7 +83,7 @@ while :; do
       ;;
     --mphp_ver)
       mphp_ver=$2; mphp_flag=y; shift 2
-      [[ ! "${mphp_ver}" =~ ^8[4-5]$ ]] && { echo "${CWARNING}mphp_ver input error! Please only input 84 or 85 (PHP < 8.4 discontinued for security)${CEND}"; unset mphp_ver mphp_flag; }
+      [[ ! "${mphp_ver}" =~ ^8[4-6]$ ]] && { echo "${CWARNING}mphp_ver input error! Please only input 84, 85, or 86 (PHP < 8.4 discontinued for security)${CEND}"; unset mphp_ver mphp_flag; }
       ;;
     --proxy)
       proxy_flag=y; shift 1
@@ -357,10 +366,11 @@ What Are You Doing?
         echo -e "\t${CMSG} 0${CEND}. PHP ${PHP_main_ver} (default)"
         [ -e "/dev/shm/php84-cgi.sock" ] && echo -e "\t${CMSG} 1${CEND}. PHP 8.4"
         [ -e "/dev/shm/php85-cgi.sock" ] && echo -e "\t${CMSG} 2${CEND}. PHP 8.5"
+        [ -e "/dev/shm/php86-cgi.sock" ] && echo -e "\t${CMSG} 3${CEND}. PHP 8.6"
         read -e -p "Please input a number:(Default 0 press Enter) " php_option
         php_option=${php_option:-0}
-        if [[ ! ${php_option} =~ ^[0-2]$|^1[0-1]$ ]]; then
-          echo "${CWARNING}input error! Please only input number 0~2${CEND}"
+        if [[ ! ${php_option} =~ ^[0-3]$|^1[0-2]$ ]]; then
+          echo "${CWARNING}input error! Please only input number 0~3${CEND}"
         else
           break
         fi
@@ -369,6 +379,7 @@ What Are You Doing?
     case "${php_option}" in
       1|10) mphp_ver=84 ;;
       2|11) mphp_ver=85 ;;
+      3|12) mphp_ver=86 ;;
     esac
     [ ! -e "/dev/shm/php${mphp_ver}-cgi.sock" ] && unset mphp_ver
   fi

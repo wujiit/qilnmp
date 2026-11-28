@@ -154,6 +154,9 @@ DEMO() {
   fi
 
   [ -d "${wwwroot_dir}/default/phpMyAdmin" ] && add_quick_link "phpMyAdmin" "/phpMyAdmin/"
+  if [ -f "${wwwroot_dir}/default/adminer.php" ] || ls adminer*.php >/dev/null 2>&1; then
+    add_quick_link "Adminer (PostgreSQL/MySQL管理)" "/adminer.php"
+  fi
 
   [ ${quick_link_count} -eq 0 ] && quick_links_html='<p class="muted">暂无可用入口。</p>'
 
@@ -292,6 +295,12 @@ EOF
         [ -e eaccelerator-*/control.php ] && /bin/cp eaccelerator-*/control.php ${wwwroot_dir}/default
         ;;
     esac
+
+    local adminer_src=$(ls adminer*.php 2>/dev/null | head -1)
+    if [ -n "${adminer_src}" -a ! -f "${wwwroot_dir}/default/adminer.php" ]; then
+      /bin/cp -f "${adminer_src}" ${wwwroot_dir}/default/adminer.php
+      chmod 644 ${wwwroot_dir}/default/adminer.php
+    fi
   fi
   chown -R ${run_user}:${run_group} ${wwwroot_dir}/default
   [ -e /bin/systemctl ] && systemctl daemon-reload

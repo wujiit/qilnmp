@@ -21,7 +21,7 @@ checkDownload() {
   if [ "${with_old_openssl_flag}" == 'y' ]; then
     echo "Download openSSL..."
     # PHP 8.4+ requires OpenSSL >= 1.1.1, use openssl11_ver instead of openssl_ver
-    if [[ ${php_option} =~ ^1[4-5]$ ]] || [[ "${mphp_ver}" =~ ^8[4-5]$ ]]; then
+    if [[ ${php_option} =~ ^1[4-6]$ ]] || [[ "${mphp_ver}" =~ ^8[4-6]$ ]]; then
       src_url=${mirror_link}/src/openssl-${openssl11_ver}.tar.gz
       src_url_backup=https://github.com/openssl/openssl/releases/download/OpenSSL_${openssl11_ver//./_}/openssl-${openssl11_ver}.tar.gz
       Download_src; unset src_url_backup
@@ -136,7 +136,7 @@ checkDownload() {
     src_url=http://archive.apache.org/dist/apr/apr-${apr_ver}.tar.gz && Download_src
   fi
 
-  if [[ "${db_option}" =~ ^[1-9]$|^1[0-6]$ ]]; then
+  if [[ "${db_option}" =~ ^[1-9]$|^1[0-7]$ ]]; then
     if [[ "${db_option}" =~ ^[125679]$|^10$|^15$|^16$ ]] && [ "${dbinstallmethod}" == "2" ]; then
       [[ "${db_option}" =~ ^[2567]$|^10$|^16$ ]] && boost_ver=${boost_oldver}
       [[ "${db_option}" =~ ^9$ ]] && boost_ver=${boost_percona_ver}
@@ -492,28 +492,28 @@ checkDownload() {
         src_url_backup=https://downloads.mysql.com/archives/get/p/23/file/${FILE_NAME}
         Download_src; unset src_url_backup
         ;;
-      13)
-        FILE_NAME=postgresql-${pgsql_ver}.tar.gz
-        if [ "${OUTIP_STATE}"x == "China"x ]; then
-          DOWN_ADDR_PGSQL=https://mirrors.tuna.tsinghua.edu.cn/postgresql/source/v${pgsql_ver}
-          DOWN_ADDR_PGSQL_BK=https://mirrors.ustc.edu.cn/postgresql/source/v${pgsql_ver}
-        else
-          DOWN_ADDR_PGSQL=https://ftp.postgresql.org/pub/source/v${pgsql_ver}
-          DOWN_ADDR_PGSQL_BK=https://ftp.heanet.ie/mirrors/postgresql/source/v${pgsql_ver}
+      13|17)
+        if [ "${db_option}" == '13' ]; then
+          local detected_ver=$(ls postgresql-18.*.tar.gz 2>/dev/null | sort -V | tail -1 | sed -E 's/.*postgresql-(18\.[0-9]+)\.tar\.gz$/\1/')
+          pgsql_ver=${detected_ver:-${pgsql18_ver:-18.7}}
+        elif [ "${db_option}" == '17' ]; then
+          local detected_ver=$(ls postgresql-19.*.tar.gz 2>/dev/null | sort -V | tail -1 | sed -E 's/.*postgresql-(19\.[0-9]+)\.tar\.gz$/\1/')
+          pgsql_ver=${detected_ver:-${pgsql19_ver:-19.0}}
         fi
-        src_url=${DOWN_ADDR_PGSQL}/${FILE_NAME} && Download_src
-        src_url=${DOWN_ADDR_PGSQL}/${FILE_NAME}.md5 && Download_src
-        PGSQL_TAR_MD5=$(awk '{print $1}' ${FILE_NAME}.md5)
-        [ -z "${PGSQL_TAR_MD5}" ] && PGSQL_TAR_MD5=$(curl -s ${DOWN_ADDR_PGSQL_BK}/${FILE_NAME}.md5 | grep ${FILE_NAME} | awk '{print $1}')
-        tryDlCount=0
-        while [ "$(md5sum ${FILE_NAME} | awk '{print $1}')" != "${PGSQL_TAR_MD5}" ]; do
-          wget -c --no-check-certificate ${DOWN_ADDR_PGSQL_BK}/${FILE_NAME};sleep 1
-          let "tryDlCount++"
-          [ "$(md5sum ${FILE_NAME} | awk '{print $1}')" == "${PGSQL_TAR_MD5}" -o "${tryDlCount}" == '6' ] && break || continue
-        done
-        if [ "${tryDlCount}" == '6' ]; then
-          echo "${CFAILURE}${FILE_NAME} download failed, Please contact the author! ${CEND}"
-          kill -9 $$; exit 1;
+        FILE_NAME=postgresql-${pgsql_ver}.tar.gz
+        if [ -s "${FILE_NAME}" ] && Check_download_file "${FILE_NAME}"; then
+          echo "[${CMSG}${FILE_NAME}${CEND}] found in local src directory"
+        else
+          echo "Download PostgreSQL-${pgsql_ver} source package..."
+          if [ "${OUTIP_STATE}"x == "China"x ]; then
+            src_url=https://mirrors.tuna.tsinghua.edu.cn/postgresql/source/v${pgsql_ver}/${FILE_NAME}
+            src_url_backup=https://ftp.postgresql.org/pub/source/v${pgsql_ver}/${FILE_NAME}
+          else
+            src_url=https://ftp.postgresql.org/pub/source/v${pgsql_ver}/${FILE_NAME}
+            src_url_backup=https://mirrors.tuna.tsinghua.edu.cn/postgresql/source/v${pgsql_ver}/${FILE_NAME}
+          fi
+          Download_src
+          unset src_url_backup
         fi
         ;;
       14)
@@ -543,8 +543,8 @@ checkDownload() {
     esac
   fi
 
-  # PHP (Supported: 8.2 ~ 8.5)
-  if [[ "${php_option}" =~ ^1[2-5]$ ]] || [[ "${mphp_ver}" =~ ^8[2-5]$ ]]; then
+  # PHP (Supported: 8.4 ~ 8.6)
+  if [[ "${php_option}" =~ ^1[2-6]$ ]] || [[ "${mphp_ver}" =~ ^8[2-6]$ ]]; then
     echo "PHP common..."
     src_url=${mirror_link}/src/libiconv-${libiconv_ver}.tar.gz
     src_url_backup=https://ftp.gnu.org/pub/gnu/libiconv/libiconv-${libiconv_ver}.tar.gz
@@ -590,6 +590,10 @@ checkDownload() {
     elif [ "${php_option}" == '15' ] || [ "${mphp_ver}" == '85' ]; then
       src_url=${mirror_link}/src/php-${php85_ver}.tar.gz
       src_url_backup=https://www.php.net/distributions/php-${php85_ver}.tar.gz
+      Download_src; unset src_url_backup
+    elif [ "${php_option}" == '16' ] || [ "${mphp_ver}" == '86' ]; then
+      src_url=${mirror_link}/src/php-${php86_ver}.tar.gz
+      src_url_backup=https://www.php.net/distributions/php-${php86_ver}.tar.gz
       Download_src; unset src_url_backup
     fi
   fi

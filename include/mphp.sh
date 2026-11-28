@@ -30,8 +30,12 @@ Install_MPHP() {
           . include/php-8.5.sh
           Install_PHP85 2>&1 | tee -a ${oneinstack_dir}/install.log
           ;;
+        86)
+          . include/php-8.6.sh
+          Install_PHP86 2>&1 | tee -a ${oneinstack_dir}/install.log
+          ;;
         *)
-          echo "${CFAILURE}PHP${mphp_ver} is not supported. PHP < 8.4 is discontinued due to critical CVE-2026-109618/109619 vulnerabilities. Available options: 84 or 85.${CEND}"
+          echo "${CFAILURE}PHP${mphp_ver} is not supported. PHP < 8.4 is discontinued due to critical CVE-2026-109618/109619 vulnerabilities. Available options: 84, 85, or 86.${CEND}"
           [ -e "/lib/systemd/system/php-fpm.service_bk" ] && /bin/mv /lib/systemd/system/php-fpm.service{_bk,}
           return 1
           ;;

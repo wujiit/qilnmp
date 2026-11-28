@@ -20,8 +20,9 @@ Is_php_related_version_key() {
     apache_ver|pcre_ver|apr_ver|apr_util_ver|nghttp2_ver|\
     mysql55_ver|mysql56_ver|mysql57_ver|mysql80_ver|mysql82_ver|mysql84_ver|mysql90_ver|mysql91_ver|\
     mariadb55_ver|mariadb1011_ver|mariadb105_ver|mariadb104_ver|mariadb106_ver|mariadb114_ver|mariadb118_ver|\
+    pgsql_ver|pgsql18_ver|pgsql19_ver|\
     redis_ver|memcached_ver|jemalloc_ver|pureftpd_ver|\
-    php84_ver|php85_ver|\
+    php84_ver|php85_ver|php86_ver|\
     openssl_ver|openssl11_ver|openssl3_ver|\
     libiconv_ver|curl_ver|libmcrypt_ver|mcrypt_ver|mhash_ver|freetype_ver|\
     argon2_ver|libsodium_ver|libsodium_up_ver|zlib_ver|libzip_ver|libxml2_ver|icu4c_ver|\
@@ -261,6 +262,16 @@ Ensure_mirror_compatible_core_versions() {
       php85_ver=${latest_ver}
       let "adjusted_count++"
       echo "${CWARNING}Mirror does not provide php-${old_ver}.tar.gz, auto-adjust php85_ver=${php85_ver}${CEND}"
+    fi
+  fi
+
+  if ! grep -Fxq "php-${php86_ver}.tar.gz" "${resource_file}"; then
+    latest_ver=$(grep -E '^php-8\.6\.[0-9]+\.tar\.gz$' "${resource_file}" | sed -E 's/^php-(8\.6\.[0-9]+)\.tar\.gz$/\1/' | sort -V | tail -1)
+    if [ -n "${latest_ver}" ]; then
+      old_ver=${php86_ver}
+      php86_ver=${latest_ver}
+      let "adjusted_count++"
+      echo "${CWARNING}Mirror does not provide php-${old_ver}.tar.gz, auto-adjust php86_ver=${php86_ver}${CEND}"
     fi
   fi
 

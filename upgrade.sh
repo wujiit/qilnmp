@@ -49,10 +49,16 @@ Sync_versions_from_mirror
 [ -e "./include/ois.${ARCH}" ] && [ ! -x "./include/ois.${ARCH}" ] && chmod +x "./include/ois.${ARCH}" >/dev/null 2>&1
 OUTIP_STATE=$(./include/ois.${ARCH} ip_state)
 
+version() {
+  echo "version: 1.1.0"
+  echo "updated date: 2026-11-28"
+}
+
 Show_Help() {
   echo
   echo "Usage: $0  command ...[version]....
   --help, -h                  Show this help message
+  --version, -v               Show version info
   --nginx        [version]    Upgrade Nginx
   --tengine      [version]    Upgrade Tengine
   --openresty    [version]    Upgrade OpenResty
@@ -67,7 +73,7 @@ Show_Help() {
 }
 
 ARG_NUM=$#
-TEMP=`getopt -o h --long help,nginx:,tengine:,openresty:,db:,php:,redis:,memcached:,phpmyadmin:,oneinstack,acme.sh -- "$@" 2>/dev/null`
+TEMP=`getopt -o hvV --long help,version,nginx:,tengine:,openresty:,db:,php:,redis:,memcached:,phpmyadmin:,oneinstack,acme.sh -- "$@" 2>/dev/null`
 [ $? != 0 ] && echo "${CWARNING}ERROR: unknown argument! ${CEND}" && Show_Help && exit 1
 eval set -- "${TEMP}"
 while :; do
@@ -75,6 +81,9 @@ while :; do
   case "$1" in
     -h|--help)
       Show_Help; exit 0
+      ;;
+    -v|-V|--version)
+      version; exit 0
       ;;
     --nginx)
       nginx_flag=y; NEW_nginx_ver=$2; shift 2

@@ -38,13 +38,16 @@ percona57_ver=5.7.42-46
 percona56_ver=5.6.51-91.0
 percona55_ver=5.5.62-38.14
 
-pgsql_ver=12.7
+pgsql18_ver=18.7
+pgsql19_ver=19.0
+pgsql_ver=18.7
 
 mongodb_ver=4.0.26
 
-# PHP (Supported: 8.4 ~ 8.5 for CVE-2026-109618/109619 security baseline)
+# PHP (Supported: 8.4 ~ 8.6 for CVE-2026-109618/109619 security baseline)
 php84_ver=8.4.27
 php85_ver=8.5.12
+php86_ver=8.6.0
 
 libiconv_ver=1.7
 libxml2_ver=2.9.14
@@ -103,6 +106,9 @@ pecl_mongo_ver=1.6.16
 # phpMyadmin
 phpmyadmin_ver=5.2.3
 phpmyadmin_oldver=4.9.11
+
+# Adminer (DB Web Manager for MySQL & PostgreSQL)
+adminer_ver=6.3.1
 
 # jemalloc
 jemalloc_ver=5.3.0

@@ -47,8 +47,8 @@ xcachepwd=`< /dev/urandom tr -dc A-Za-z0-9 | head -c8`
 dbinstallmethod=1
 
 version() {
-  echo "version: 2.6"
-  echo "updated date: 2023-02-04"
+  echo "version: 1.1.0"
+  echo "updated date: 2026-11-28"
 }
 
 Show_Help() {
@@ -57,19 +57,20 @@ Show_Help() {
   --help, -h                  Show this help message, More: https://qiling.jingxialai.com/qilnmp
   --version, -v               Show version info
   --nginx_option [1-4]        Install Web server (1: Nginx, 2: Tengine, 3: OpenResty, 4: Caddy)
-  --php_option [1-2]          Install PHP version (1=PHP8.4.27, 2=PHP8.5.12)
-  --mphp_ver [84~85]          Install another PHP version (PATH: ${php_install_dir}\${mphp_ver})
+  --php_option [1-3]          Install PHP version (1=PHP8.4.27, 2=PHP8.5.12, 3=PHP8.6.0)
+  --mphp_ver [84~86]          Install another PHP version (PATH: ${php_install_dir}\${mphp_ver})
   --mphp_addons               Only install another PHP addons
   --phpcache_option [1-2]     Install PHP opcode cache, default: 1 opcache (1: opcache, 2: apcu)
   --php_extensions [ext name] Install PHP extensions, include imagick,fileinfo,redis,memcached,
                               mongodb,swoole,xdebug,phalcon,yaf,yar,imap,ldap,calendar
-  --db_option [1-16]          Install DB version (Recommended: 1=MySQL 8.0, 15=MySQL 9.0, 5=MariaDB 10.11, 16=MariaDB 11.4)
+  --db_option [1-17]          Install DB version (Recommended: 1=MySQL 8.0, 15=MySQL 9.0, 5=MariaDB 10.11, 16=MariaDB 11.4, 13=PostgreSQL 18, 17=PostgreSQL 19)
   --dbinstallmethod [1-2]     DB install method, default: 1 binary install
   --dbrootpwd [password]      DB super password
   --pureftpd                  Install Pure-Ftpd
   --redis                     Install Redis
   --memcached                 Install Memcached
   --phpmyadmin                Install phpMyAdmin
+  --adminer                   Install Adminer (Database Web Manager for MySQL & PostgreSQL)
   --ssh_port [No.]            SSH port
   --firewall                  Enable firewall
   --md5sum                    Check md5sum
@@ -77,7 +78,7 @@ Show_Help() {
   "
 }
 ARG_NUM=$#
-TEMP=`getopt -o hvV --long help,version,nginx_option:,php_option:,mphp_ver:,mphp_addons,phpcache_option:,php_extensions:,db_option:,dbrootpwd:,dbinstallmethod:,pureftpd,redis,memcached,phpmyadmin,ssh_port:,firewall,md5sum,reboot -- "$@" 2>/dev/null`
+TEMP=`getopt -o hvV --long help,version,nginx_option:,php_option:,mphp_ver:,mphp_addons,phpcache_option:,php_extensions:,db_option:,dbrootpwd:,dbinstallmethod:,pureftpd,redis,memcached,phpmyadmin,adminer,ssh_port:,firewall,md5sum,reboot -- "$@" 2>/dev/null`
 [ $? != 0 ] && echo "${CWARNING}ERROR: unknown argument! ${CEND}" && Show_Help && exit 1
 eval set -- "${TEMP}"
 while :; do
@@ -118,16 +119,16 @@ while :; do
   --php_option)
     php_option_input=$2
     shift 2
-    if [[ "${php_option_input}" =~ ^[1-2]$ ]]; then
+    if [[ "${php_option_input}" =~ ^[1-3]$ ]]; then
       php_option=$((php_option_input + 13))
-    elif [[ "${php_option_input}" =~ ^1[4-5]$ ]]; then
+    elif [[ "${php_option_input}" =~ ^1[4-6]$ ]]; then
       php_option=${php_option_input}
     elif [[ "${php_option_input}" =~ ^([1-9]|1[0-3])$ ]]; then
       echo "${CFAILURE}PHP < 8.4 is discontinued due to critical unpatched CVEs (CVE-2026-109618/109619 php2shell) & EOL.${CEND}"
-      echo "${CWARNING}Please choose PHP 8.4 (8.4.27) or PHP 8.5 (8.5.12) (option 1~2 or 14~15).${CEND}"
+      echo "${CWARNING}Please choose PHP 8.4 (8.4.27), PHP 8.5 (8.5.12), or PHP 8.6 (8.6.0) (option 1~3 or 14~16).${CEND}"
       exit 1
     else
-      echo "${CWARNING}php_option input error! Please only input number 1~2 (1=PHP8.4.27, 2=PHP8.5.12)${CEND}"
+      echo "${CWARNING}php_option input error! Please only input number 1~3 (1=PHP8.4.27, 2=PHP8.5.12, 3=PHP8.6.0)${CEND}"
       exit 1
     fi
     [ -e "${php_install_dir}/bin/phpize" ] && {
@@ -139,8 +140,8 @@ while :; do
     mphp_ver=$2
     mphp_flag=y
     shift 2
-    [[ ! "${mphp_ver}" =~ ^8[4-5]$ ]] && {
-      echo "${CFAILURE}mphp_ver input error! PHP < 8.4 is discontinued due to critical CVE-2026-109618/109619. Available options: 84 or 85${CEND}"
+    [[ ! "${mphp_ver}" =~ ^8[4-6]$ ]] && {
+      echo "${CFAILURE}mphp_ver input error! PHP < 8.4 is discontinued due to critical CVE-2026-109618/109619. Available options: 84, 85, or 86${CEND}"
       exit 1
     }
     ;;
@@ -177,7 +178,7 @@ while :; do
         echo "${CWARNING}Database already installed! ${CEND}"
         unset db_option
       }
-    elif [ "${db_option}" == '13' ]; then
+    elif [ "${db_option}" == '13' ] || [ "${db_option}" == '17' ]; then
       [ -e "${pgsql_install_dir}/bin/psql" ] && {
         echo "${CWARNING}PostgreSQL already installed! ${CEND}"
         unset db_option
@@ -188,7 +189,7 @@ while :; do
         unset db_option
       }
     else
-      echo "${CWARNING}db_option input error! Please only input number 1~16${CEND}"
+      echo "${CWARNING}db_option input error! Please only input number 1~17${CEND}"
       exit 1
     fi
     ;;
@@ -236,6 +237,14 @@ while :; do
     [ -d "${wwwroot_dir}/default/phpMyAdmin" ] && {
       echo "${CWARNING}phpMyAdmin already installed! ${CEND}"
       unset phpmyadmin_flag
+    }
+    ;;
+  --adminer)
+    adminer_flag=y
+    shift 1
+    [ -f "${wwwroot_dir}/default/adminer.php" ] && {
+      echo "${CWARNING}Adminer already installed! ${CEND}"
+      unset adminer_flag
     }
     ;;
   --ssh_port)
@@ -410,14 +419,15 @@ if [ ${ARG_NUM} == 0 ]; then
           echo -e "\t${CMSG}10${CEND}. Install Percona-5.7"
           echo -e "\t${CMSG}11${CEND}. Install Percona-5.6"
           echo -e "\t${CMSG}12${CEND}. Install Percona-5.5"
-          echo -e "\t${CMSG}13${CEND}. Install PostgreSQL"
+          echo -e "\t${CMSG}13${CEND}. Install PostgreSQL-18"
           echo -e "\t${CMSG}14${CEND}. Install MongoDB"
           echo -e "\t${CMSG}15${CEND}. Install MySQL-9.0"
           echo -e "\t${CMSG}16${CEND}. Install MariaDB-11.4"
+          echo -e "\t${CMSG}17${CEND}. Install PostgreSQL-19"
           read -e -p "Please input a number:(Default ${db_recommend_option} press Enter) " db_option
           db_option=${db_option:-${db_recommend_option}}
-          if [[ "${db_option}" =~ ^[1-9]$|^1[0-6]$ ]]; then
-            if [ "${db_option}" == '13' ]; then
+          if [[ "${db_option}" =~ ^[1-9]$|^1[0-7]$ ]]; then
+            if [ "${db_option}" == '13' ] || [ "${db_option}" == '17' ]; then
               [ -e "${pgsql_install_dir}/bin/psql" ] && { echo "${CWARNING}PostgreSQL already installed! ${CEND}"; unset db_option; break; }
             elif [ "${db_option}" == '14' ]; then
               [ -e "${mongo_install_dir}/bin/mongo" ] && { echo "${CWARNING}MongoDB already installed! ${CEND}"; unset db_option; break; }
@@ -425,7 +435,7 @@ if [ ${ARG_NUM} == 0 ]; then
               [ -d "${db_install_dir}/support-files" ] && { echo "${CWARNING}Database already installed! ${CEND}"; unset db_option; break; }
             fi
             while :; do
-              if [ "${db_option}" == '13' ]; then
+              if [ "${db_option}" == '13' ] || [ "${db_option}" == '17' ]; then
                 read -e -p "Please input the postgres password of PostgreSQL(default: ${dbpostgrespwd}): " dbpwd
                 dbpwd=${dbpwd:-${dbpostgrespwd}}
               elif [ "${db_option}" == '14' ]; then
@@ -437,7 +447,7 @@ if [ ${ARG_NUM} == 0 ]; then
               fi
               [ -n "`echo ${dbpwd} | grep '[+|&]'`" ] && { echo "${CWARNING}input error,not contain a plus sign (+) and & ${CEND}"; continue; }
               if (( ${#dbpwd} >= 5 )); then
-                if [ "${db_option}" == '13' ]; then
+                if [ "${db_option}" == '13' ] || [ "${db_option}" == '17' ]; then
                   dbpostgrespwd=${dbpwd}
                 elif [ "${db_option}" == '14' ]; then
                   dbmongopwd=${dbpwd}
@@ -470,7 +480,7 @@ if [ ${ARG_NUM} == 0 ]; then
             fi
             break
           else
-            echo "${CWARNING}input error! Please only input number 1~16${CEND}"
+            echo "${CWARNING}input error! Please only input number 1~17${CEND}"
           fi
         done
       fi
@@ -491,15 +501,18 @@ if [ ${ARG_NUM} == 0 ]; then
         while :; do echo
           echo 'Please select a version of the PHP (PHP <8.4 discontinued for CVE-2026-109618/109619 security):'
           echo -e "\t${CMSG} 1${CEND}. Install php-8.4 (8.4.27, Stable Security Baseline)"
-          echo -e "\t${CMSG} 2${CEND}. Install php-8.5 (8.5.12, Latest Features)"
+          echo -e "\t${CMSG} 2${CEND}. Install php-8.5 (8.5.12, Modern Production)"
+          echo -e "\t${CMSG} 3${CEND}. Install php-8.6 (8.6.0, Latest Release)"
           php_recommend_option_ui=1
           if [ "${php_recommend_option}" == '15' ]; then
             php_recommend_option_ui=2
+          elif [ "${php_recommend_option}" == '16' ]; then
+            php_recommend_option_ui=3
           fi
           read -e -p "Please input a number:(Default ${php_recommend_option_ui} press Enter) " php_option_ui
           php_option_ui=${php_option_ui:-${php_recommend_option_ui}}
-          if [[ ! ${php_option_ui} =~ ^[1-2]$ ]]; then
-            echo "${CWARNING}input error! Please only input number 1~2 (1=PHP8.4.27, 2=PHP8.5.12)${CEND}"
+          if [[ ! ${php_option_ui} =~ ^[1-3]$ ]]; then
+            echo "${CWARNING}input error! Please only input number 1~3 (1=PHP8.4.27, 2=PHP8.5.12, 3=PHP8.6.0)${CEND}"
           else
             php_option=$((php_option_ui + 13))
             Warn_If_Selection_Risky
@@ -518,7 +531,7 @@ if [ ${ARG_NUM} == 0 ]; then
   fi
 
   # PHP opcode cache and extensions
-  if [[ ${php_option} =~ ^1[4-5]$ ]] || [ -e "${php_install_dir}/bin/phpize" ]; then
+  if [[ ${php_option} =~ ^1[4-6]$ ]] || [ -e "${php_install_dir}/bin/phpize" ]; then
     while :; do echo
       read -e -p "Do you want to install opcode cache of the PHP? [y/n]: " phpcache_flag
       if [[ ! ${phpcache_flag} =~ ^[y,n]$ ]]; then
@@ -604,7 +617,7 @@ if [ ${ARG_NUM} == 0 ]; then
   done
 
   # check phpMyAdmin
-  if [[ ${php_option} =~ ^1[2-5]$ ]] || [ -e "${php_install_dir}/bin/phpize" ]; then
+  if [[ ${php_option} =~ ^1[2-6]$ ]] || [ -e "${php_install_dir}/bin/phpize" ]; then
     while :; do echo
       read -e -p "Do you want to install phpMyAdmin? [y/n]: " phpmyadmin_flag
       if [[ ! ${phpmyadmin_flag} =~ ^[y,n]$ ]]; then
@@ -770,7 +783,7 @@ case "${db_option}" in
     ;;
   13)
     . include/postgresql.sh
-    Install_PostgreSQL 2>&1 | tee -a ${oneinstack_dir}/install.log
+    Install_PostgreSQL18 2>&1 | tee -a ${oneinstack_dir}/install.log
     ;;
   14)
     . include/mongodb.sh
@@ -783,6 +796,10 @@ case "${db_option}" in
   16)
     . include/mariadb-11.4.sh
     Install_MariaDB114 2>&1 | tee -a ${oneinstack_dir}/install.log
+    ;;
+  17)
+    . include/postgresql.sh
+    Install_PostgreSQL19 2>&1 | tee -a ${oneinstack_dir}/install.log
     ;;
 esac
 
@@ -811,7 +828,7 @@ esac
 case "${php_option}" in
   1|2|3|4|5|6|7|8|9|10|11|12|13)
     echo "${CFAILURE}PHP < 8.4 is discontinued due to critical unpatched CVEs (CVE-2026-109618/109619 php2shell) & EOL.${CEND}"
-    echo "${CWARNING}Please choose PHP 8.4 (8.4.27) or PHP 8.5 (8.5.12) (option 1~2).${CEND}"
+    echo "${CWARNING}Please choose PHP 8.4 (8.4.27), PHP 8.5 (8.5.12), or PHP 8.6 (8.6.0) (option 1~3).${CEND}"
     exit 1
     ;;
   14)
@@ -821,6 +838,10 @@ case "${php_option}" in
   15)
     . include/php-8.5.sh
     Install_PHP85 2>&1 | tee -a ${oneinstack_dir}/install.log
+    ;;
+  16)
+    . include/php-8.6.sh
+    Install_PHP86 2>&1 | tee -a ${oneinstack_dir}/install.log
     ;;
 esac
 
@@ -983,6 +1004,12 @@ if [ "${phpmyadmin_flag}" == 'y' ]; then
   Install_phpMyAdmin 2>&1 | tee -a ${oneinstack_dir}/install.log
 fi
 
+# Adminer
+if [ "${adminer_flag}" == 'y' ] || ls ${oneinstack_dir}/src/adminer*.php >/dev/null 2>&1; then
+  . include/adminer.sh
+  Install_Adminer 2>&1 | tee -a ${oneinstack_dir}/install.log
+fi
+
 # redis
 if [ "${redis_flag}" == 'y' ]; then
   . include/redis.sh
@@ -1025,21 +1052,22 @@ echo "Total QILNMP Install Time: ${CQUESTION}${installTime}${CEND} minutes"
 [[ "${db_option}" =~ ^[1-9]$|^1[0-2]$|^1[5-6]$ ]] && echo "$(printf "%-32s" "Database data dir:")${CMSG}${db_data_dir}${CEND}"
 [[ "${db_option}" =~ ^[1-9]$|^1[0-2]$|^1[5-6]$ ]] && echo "$(printf "%-32s" "Database user:")${CMSG}root${CEND}"
 [[ "${db_option}" =~ ^[1-9]$|^1[0-2]$|^1[5-6]$ ]] && echo "$(printf "%-32s" "Database password:")${CMSG}${dbrootpwd}${CEND}"
-[ "${db_option}" == '13' ] && echo -e "\n$(printf "%-32s" "PostgreSQL install dir:")${CMSG}${pgsql_install_dir}${CEND}"
-[ "${db_option}" == '13' ] && echo "$(printf "%-32s" "PostgreSQL data dir:")${CMSG}${pgsql_data_dir}${CEND}"
-[ "${db_option}" == '13' ] && echo "$(printf "%-32s" "PostgreSQL user:")${CMSG}postgres${CEND}"
-[ "${db_option}" == '13' ] && echo "$(printf "%-32s" "postgres password:")${CMSG}${dbpostgrespwd}${CEND}"
+[[ "${db_option}" =~ ^1[37]$ ]] && echo -e "\n$(printf "%-32s" "PostgreSQL install dir:")${CMSG}${pgsql_install_dir}${CEND}"
+[[ "${db_option}" =~ ^1[37]$ ]] && echo "$(printf "%-32s" "PostgreSQL data dir:")${CMSG}${pgsql_data_dir}${CEND}"
+[[ "${db_option}" =~ ^1[37]$ ]] && echo "$(printf "%-32s" "PostgreSQL user:")${CMSG}postgres${CEND}"
+[[ "${db_option}" =~ ^1[37]$ ]] && echo "$(printf "%-32s" "postgres password:")${CMSG}${dbpostgrespwd}${CEND}"
 [ "${db_option}" == '14' ] && echo -e "\n$(printf "%-32s" "MongoDB install dir:")${CMSG}${mongo_install_dir}${CEND}"
 [ "${db_option}" == '14' ] && echo "$(printf "%-32s" "MongoDB data dir:")${CMSG}${mongo_data_dir}${CEND}"
 [ "${db_option}" == '14' ] && echo "$(printf "%-32s" "MongoDB user:")${CMSG}root${CEND}"
 [ "${db_option}" == '14' ] && echo "$(printf "%-32s" "MongoDB password:")${CMSG}${dbmongopwd}${CEND}"
-[[ "${php_option}" =~ ^1[2-5]$ ]] && echo -e "\n$(printf "%-32s" "PHP install dir:")${CMSG}${php_install_dir}${CEND}"
+[[ "${php_option}" =~ ^1[2-6]$ ]] && echo -e "\n$(printf "%-32s" "PHP install dir:")${CMSG}${php_install_dir}${CEND}"
 [ "${phpcache_option}" == '1' ] && echo "$(printf "%-32s" "Opcache Control Panel URL:")${CMSG}http://${IPADDR}/ocp.php${CEND}"
 [ "${phpcache_option}" == '2' ] && echo "$(printf "%-32s" "APC Control Panel URL:")${CMSG}http://${IPADDR}/apc.php${CEND}"
 [ "${pureftpd_flag}" == 'y' ] && echo -e "\n$(printf "%-32s" "Pure-FTPd install dir:")${CMSG}${pureftpd_install_dir}${CEND}"
 [ "${pureftpd_flag}" == 'y' ] && echo "$(printf "%-32s" "Create FTP virtual script:")${CMSG}./pureftpd_vhost.sh${CEND}"
 [ "${phpmyadmin_flag}" == 'y' ] && echo -e "\n$(printf "%-32s" "phpMyAdmin dir:")${CMSG}${wwwroot_dir}/default/phpMyAdmin${CEND}"
 [ "${phpmyadmin_flag}" == 'y' ] && echo "$(printf "%-32s" "phpMyAdmin Control Panel URL:")${CMSG}http://${IPADDR}/phpMyAdmin${CEND}"
+[ -f "${wwwroot_dir}/default/adminer.php" ] && echo "$(printf "%-32s" "Adminer Control Panel URL:")${CMSG}http://${IPADDR}/adminer.php${CEND}"
 [ "${redis_flag}" == 'y' ] && echo -e "\n$(printf "%-32s" "redis install dir:")${CMSG}${redis_install_dir}${CEND}"
 [ "${memcached_flag}" == 'y' ] && echo -e "\n$(printf "%-32s" "memcached install dir:")${CMSG}${memcached_install_dir}${CEND}"
 if [[ ${nginx_option} =~ ^[1-4]$ ]] || [ "${caddy_flag}" == 'y' ]; then

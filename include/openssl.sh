@@ -17,40 +17,52 @@
 if openssl version | grep -Eqi 'OpenSSL 1.0.2*'; then
   php84_with_openssl="--with-openssl=${openssl_install_dir}"
   php85_with_openssl="--with-openssl=${openssl_install_dir}"
+  php86_with_openssl="--with-openssl=${openssl_install_dir}"
 
   php84_with_ssl="--with-ssl=${openssl_install_dir}"
   php85_with_ssl="--with-ssl=${openssl_install_dir}"
+  php86_with_ssl="--with-ssl=${openssl_install_dir}"
 
   php84_with_curl="--with-curl"
   php85_with_curl="--with-curl"
-  [[ ${php_option} =~ ^1[4-5]$ ]] || [[ "${mphp_ver}" =~ ^8[4-5]$ ]] && with_old_openssl_flag=y
+  php86_with_curl="--with-curl"
+  [[ ${php_option} =~ ^1[4-6]$ ]] || [[ "${mphp_ver}" =~ ^8[4-6]$ ]] && with_old_openssl_flag=y
 elif openssl version | grep -Eqi 'OpenSSL 1.1.*'; then
   php84_with_openssl="--with-openssl"
   php85_with_openssl="--with-openssl"
+  php86_with_openssl="--with-openssl"
 
   php84_with_ssl="--with-ssl"
   php85_with_ssl="--with-ssl"
+  php86_with_ssl="--with-ssl"
 
   php84_with_curl="--with-curl"
   php85_with_curl="--with-curl"
+  php86_with_curl="--with-curl"
 elif openssl version | grep -Eqi 'OpenSSL 3.*'; then
   php84_with_openssl="--with-openssl"
   php85_with_openssl="--with-openssl"
+  php86_with_openssl="--with-openssl"
 
   php84_with_ssl="--with-ssl"
   php85_with_ssl="--with-ssl"
+  php86_with_ssl="--with-ssl"
 
   php84_with_curl="--with-curl"
   php85_with_curl="--with-curl"
+  php86_with_curl="--with-curl"
 else
   php84_with_openssl="--with-openssl=${openssl_install_dir} --with-openssl-dir=${openssl_install_dir}"
   php85_with_openssl="--with-openssl=${openssl_install_dir} --with-openssl-dir=${openssl_install_dir}"
+  php86_with_openssl="--with-openssl=${openssl_install_dir} --with-openssl-dir=${openssl_install_dir}"
 
   php84_with_ssl="--with-ssl=${openssl_install_dir}"
   php85_with_ssl="--with-ssl=${openssl_install_dir}"
+  php86_with_ssl="--with-ssl=${openssl_install_dir}"
 
   php84_with_curl="--with-curl=${curl_install_dir}"
   php85_with_curl="--with-curl=${curl_install_dir}"
+  php86_with_curl="--with-curl=${curl_install_dir}"
   with_old_openssl_flag=y
 fi
 
@@ -59,7 +71,7 @@ Install_openSSL() {
     if [ ! -e "${openssl_install_dir}/lib/libssl.a" ]; then
       pushd ${oneinstack_dir}/src > /dev/null
       # PHP 8.4+ requires OpenSSL >= 1.1.1, compile openssl11_ver instead of openssl_ver
-      if [[ ${php_option} =~ ^1[4-5]$ ]] || [[ "${mphp_ver}" =~ ^8[4-5]$ ]]; then
+      if [[ ${php_option} =~ ^1[4-6]$ ]] || [[ "${mphp_ver}" =~ ^8[4-6]$ ]]; then
         local _openssl_ver=${openssl11_ver}
       else
         local _openssl_ver=${openssl_ver}

@@ -31,8 +31,15 @@ MYSQL_BIN="${db_install_dir}/bin/mysql"
 DUMP_BIN="${db_install_dir}/bin/mysqldump"
 [ -x "${db_install_dir}/bin/mariadb-dump" ] && DUMP_BIN="${db_install_dir}/bin/mariadb-dump"
 
-DB_tmp=`${MYSQL_BIN} -uroot -p${dbrootpwd} -e "show databases\G" 2>/dev/null | grep ${DBname}`
-[ -z "${DB_tmp}" ] && { echo "Database [${DBname}] does not exist!" | tee -a ${LogFile} >&2 ; exit 1 ; }
+DB_TYPE="mysql"
+if [ -x "${pgsql_install_dir}/bin/psql" ] && { export PGPASSWORD="${dbpostgrespwd}"; ${pgsql_install_dir}/bin/psql -U postgres -h 127.0.0.1 -t -A -c "SELECT datname FROM pg_database WHERE datname='${DBname}';" 2>/dev/null | grep -qw "${DBname}"; unset PGPASSWORD; }; then
+  DB_TYPE="pgsql"
+elif [ -x "${MYSQL_BIN}" ]; then
+  DB_tmp=`${MYSQL_BIN} -uroot -p${dbrootpwd} -e "show databases\G" 2>/dev/null | grep ${DBname}`
+  [ -z "${DB_tmp}" ] && { echo "Database [${DBname}] does not exist!" | tee -a ${LogFile} >&2 ; exit 1 ; }
+else
+  echo "Database engine or target [${DBname}] not found!" | tee -a ${LogFile} >&2 ; exit 1 ;
+fi
 
 if [ -n "`ls ${OldFile} 2>/dev/null`" ]; then
   rm -f ${OldFile}
@@ -44,7 +51,13 @@ fi
 if [ -e "${NewFile}" ]; then
   echo "[${NewFile}] The Backup File is exists, Can't Backup" >> ${LogFile}
 else
-  ${DUMP_BIN} -uroot -p${dbrootpwd} --databases ${DBname} > ${DumpFile}
+  if [ "${DB_TYPE}" == "pgsql" ]; then
+    export PGPASSWORD="${dbpostgrespwd}"
+    ${pgsql_install_dir}/bin/pg_dump -U postgres -h 127.0.0.1 -F p "${DBname}" > ${DumpFile}
+    unset PGPASSWORD
+  else
+    ${DUMP_BIN} -uroot -p${dbrootpwd} --databases ${DBname} > ${DumpFile}
+  fi
   pushd ${backup_dir} > /dev/null
   tar czf ${NewFile} ${DumpFile##*/} >> ${LogFile} 2>&1
   echo "[${NewFile}] Backup success ">> ${LogFile}

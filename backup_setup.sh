@@ -114,7 +114,17 @@ done
 sed -i "s@^expired_days=.*@expired_days=${expired_days}@" ./options.conf
 
 if [ "${content_bk}" != '2' ]; then
-  databases=`${db_install_dir}/bin/mysql -uroot -p$dbrootpwd -e "show databases\G" | grep Database | awk '{print $2}' | grep -Evw "(performance_schema|information_schema|mysql|sys)"`
+  databases=""
+  if [ -x "${db_install_dir}/bin/mysql" ]; then
+    databases=`${db_install_dir}/bin/mysql -uroot -p$dbrootpwd -e "show databases\G" 2>/dev/null | grep Database | awk '{print $2}' | grep -Evw "(performance_schema|information_schema|mysql|sys)"`
+  fi
+  if [ -x "${pgsql_install_dir}/bin/psql" ]; then
+    export PGPASSWORD="${dbpostgrespwd}"
+    pg_databases=`${pgsql_install_dir}/bin/psql -U postgres -h 127.0.0.1 -t -A -c "SELECT datname FROM pg_database WHERE datistemplate = false AND datname NOT IN ('postgres');" 2>/dev/null`
+    unset PGPASSWORD
+    databases="${databases} ${pg_databases}"
+    databases=`echo ${databases} | xargs`
+  fi
   while :; do echo
     echo "Please enter one or more name for database, separate multiple database names with commas: "
     read -e -p "(Default database: `echo $databases | tr ' ' ','`) " db_name
