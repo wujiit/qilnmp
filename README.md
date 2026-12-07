@@ -4,13 +4,14 @@
 
 **现代化、高性能、轻量级 Linux LNMP 自动化部署与运维套件**
 
-专注于现代生产环境 · 锁定双安全基线 (PHP 8.4 / 8.5) · 零后台常驻进程 · 100% 纯离线构建
+专注于现代生产环境 · 锁定三安全基线 (PHP 8.4 / 8.5 / 8.6) · 零后台常驻进程 · 100% 纯离线构建
 
-[![Release](https://img.shields.io/badge/Release-2.6-blue.svg)](https://github.com/wujiit/qilnmp/releases)
-[![PHP](https://img.shields.io/badge/PHP-8.4.27%20%7C%208.5.12-777BB4.svg?logo=php&logoColor=white)](https://www.php.net)
+[![Release](https://img.shields.io/badge/Release-1.1.0-blue.svg)](https://github.com/wujiit/qilnmp/releases)
+[![PHP](https://img.shields.io/badge/PHP-8.4.27%20%7C%208.5.12%20%7C%208.6.0-777BB4.svg?logo=php&logoColor=white)](https://www.php.net)
 [![Nginx](https://img.shields.io/badge/Nginx-1.30.6-009639.svg?logo=nginx&logoColor=white)](https://nginx.org)
 [![MySQL](https://img.shields.io/badge/MySQL-8.0%20%7C%209.0-4479A1.svg?logo=mysql&logoColor=white)](https://www.mysql.com)
 [![MariaDB](https://img.shields.io/badge/MariaDB-10.11%20%7C%2011.4%20LTS-C0765A.svg?logo=mariadb&logoColor=white)](https://mariadb.org)
+[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-18%20%7C%2019-336791.svg?logo=postgresql&logoColor=white)](https://www.postgresql.org)
 [![License](https://img.shields.io/badge/License-Apache--2.0-orange.svg)](https://github.com/wujiit/qilnmp/blob/master/LICENSE)
 
 [官方网站](https://qiling.jingxialai.com/qilnmp) · [官方软件源导航](https://qiling.jingxialai.com/qilnmp/docs/sources.html) · [提交反馈 / Issue](https://github.com/wujiit/qilnmp/issues)
@@ -24,7 +25,7 @@
 - [项目说明与分支信息](#项目说明与分支信息)
 - [对比原版 OneinStack 的调整与精简](#对比原版-oneinstack-的调整与精简)
 - [服务器硬件智能感知与动态调优](#服务器硬件智能感知与动态调优)
-- [数据库选型指南：MySQL 8.0 vs MariaDB LTS](#数据库选型指南mysql-80-vs-mariadb-lts)
+- [数据库选型指南：MySQL vs MariaDB vs PostgreSQL](#数据库选型指南mysql-vs-mariadb-vs-postgresql)
 - [操作系统支持与技术断代说明](#操作系统支持与技术断代说明)
 - [快速安装部署](#快速安装部署)
 - [纯离线构建与私有镜像源支持](#纯离线构建与私有镜像源支持)
@@ -66,7 +67,7 @@ QILNMP 是基于 OneinStack 进行精简与现代版本适配的维护分支，�
 ### 1. 移除与精简的服务
 - **移除 Apache (httpd) 与 LAMP 栈**：不再提供 Apache 编译与运行配置，Web 服务专注于高性能 Nginx 架构（支持 Nginx、Tengine、OpenResty、Caddy）；
 - **移除 Tomcat 与 Java/JDK 运行时**：剔除 Tomcat 7/8/9/10 及 Adoptium/OpenJDK 等 Java 运行环境，大幅精简脚本体积与复杂度；
-- **清退 PHP 8.4 以下所有已停服旧版本**：全面移除了 PHP 5.3 ~ 8.3 全系版本（避免历史高危漏洞与 php2shell 严重 RCE 风险），当前仅支持并锁定修补后的 `PHP 8.4.27` 与 `PHP 8.5.12`；
+- **清退 PHP 8.4 以下所有已停服旧版本**：全面移除了 PHP 5.3 ~ 8.3 全系版本（避免历史高危漏洞与 php2shell 严重 RCE 风险），当前仅支持并锁定修补后的 `PHP 8.4.27`、`PHP 8.5.12` 与最新发布的 `PHP 8.6.0`；
 - **清理已淘汰的陈旧扩展**：删除了 ZendGuardLoader、eAccelerator、mcrypt 等古董扩展与陈旧补丁。
 
 ### 2. 新增与强化的专属服务
@@ -74,7 +75,7 @@ QILNMP 是基于 OneinStack 进行精简与现代版本适配的维护分支，�
 - **新增 `security.sh` 专属安全防护与防 CC 模块**：专为 Nginx 架构设计单 IP 限频（15r/s，突发 30）保护，并联动 Fail2ban 自动监控访问日志（`/data/wwwlogs/*nginx.log`），实时将频繁恶意扫描与高频 CC 攻击 IP 送入系统防火墙自动封禁；
 - **新增硬件智能感知与动态调优（`memory.sh`）**：在 1C2G、2C4G 等轻量服务器上自动检测并创建 3GB Swap，防止编译 MySQL / OpenSSL 时因内存耗尽被 Linux OOM 杀进程，并动态自适应分配 PHP-FPM 工作进程树、OPcache 与 MySQL 缓冲池大小；
 - **纯离线部署就地编译**：只要将所需源码压缩包放入本地 `src/` 目录，安装脚本会自动识别并跳过网络下载，完全不产生外部网络请求；
-- **核心组件基线现代化升级**：Nginx 升级至 1.30.6，底层编译链升级至 OpenSSL 3.5.9 LTS，数据库支持 MySQL 8.0/9.0 及 MariaDB 10.11/11.4 LTS。
+- **核心组件基线现代化升级**：Nginx 升级至 1.30.6，底层编译链升级至 OpenSSL 3.5.9 LTS，数据库支持 MySQL 8.0/9.0、MariaDB 10.11/11.4 LTS 以及现代化升级的 PostgreSQL 18/19。
 
 ---
 
@@ -99,23 +100,23 @@ QILNMP 是基于 OneinStack 进行精简与现代版本适配的维护分支，�
 
 ---
 
-## 数据库选型指南：MySQL 8.0 vs MariaDB LTS
+## 数据库选型指南：MySQL vs MariaDB vs PostgreSQL
 
-两者底层语法、数据类型与客户端协议 100% 兼容平替，但在系统资源开销与特定高级特性上各有侧重：
+QILNMP 支持 MySQL 8.0/9.0、MariaDB 10.11/11.4 LTS 以及全新现代化升级的 **PostgreSQL 18/19**：
 
 ```mermaid
 flowchart TD
-    A["新建生产环境数据库选型"] --> B{"服务器内存是否 ≤ 4GB，或主跑 WordPress/CMS？"}
-    B -- 是 (1C2G / 2C4G) --> C["优先推荐 MariaDB (10.11 / 11.4 LTS)\n• 空载仅需 150~300MB（省近 400MB 内存）\n• 自带免费线程池与 Aria 高速引擎\n• 必须认准 LTS 长期支持版"]
-    B -- 否 (4C8G / 8C16G 及以上) --> D{"是否有云厂商 RDS 托管对齐或重度二进制 JSON 需求？"}
-    D -- 是 --> E["优先推荐 MySQL 8.0 社区版\n• 原生二进制 JSON 就地更新\n• 100% 对齐阿里云 RDS / AWS RDS\n• 适合大型企业级标准化 ERP/CRM"]
-    D -- 否 --> F["两者皆可，随意二选一\n• 内存充裕下性能差异无感知\n• 驱动与业务 SQL 100% 互通无需改代码"]
+    A["新建生产环境数据库选型"] --> B{"应用类型与场景？"}
+    B -- "AI 知识库 / 向量检索 / 现代全栈" --> C["优先推荐 PostgreSQL (18 / 19)\n• PG 18: 原生异步 I/O (AIO) 与 UUID v7\n• PG 19: 原生在线 REPACK 与并发优化\n• 标配 SCRAM-SHA-256 安全认证与 Contrib 扩展集"]
+    B -- "轻量服务器 (≤4GB) / 传统 CMS 建站" --> D["优先推荐 MariaDB (10.11 / 11.4 LTS)\n• 空载仅需 150~300MB（省近 400MB 内存）\n• 自带免费线程池与 Aria 高速引擎\n• 必须认准 LTS 长期支持版"]
+    B -- "大型标准化系统 / 对齐云厂商 RDS" --> E["优先推荐 MySQL 8.0 社区版\n• 原生二进制 JSON 就地更新\n• 100% 对齐阿里云 RDS / AWS RDS\n• 适合大型企业级标准化 ERP/CRM"]
 ```
 
-### 生产选型三大黄金法则：
-1. **轻量级服务器（1核2G / 2核4G）及经典 CMS 建站首选 MariaDB**：常驻空载仅需 150~300MB（比 MySQL 8.0 节省近 400MB+），自带免费线程池优化，省下的内存可充分布置给 PHP-FPM 与 Redis；
-2. **重度依赖二进制 JSON 或对齐云厂商托管选 MySQL 8.0**：MySQL 8.0 的原生二进制 JSON 嵌套查询与局部就地更新性能优异；
-3. **生产环境选 MariaDB 必须严格认准 LTS（长期支持版）**：强烈推荐官方维护至 2028 年的 `MariaDB 10.11 LTS` 或维护至 2029 年的 `11.4 LTS`。**切勿追随滚动尝鲜版（如 short-lived 创新版）**。
+### 生产选型四大黄金法则：
+1. **AI 知识库、现代微服务与混合检索首选 PostgreSQL 18 / 19**：PostgreSQL 18 引入的底层异步 I/O（AIO）和原生 UUID v7、以及 PostgreSQL 19 的原生在线不锁表表整理（REPACK）能极大提升吞吐与运维便利性，搭配丰富的 Contrib 套件，为现代应用提供坚实底座；
+2. **轻量级服务器（1核2G / 2核4G）及经典 CMS 建站首选 MariaDB**：常驻空载仅需 150~300MB（比 MySQL 8.0 节省近 400MB+），自带免费线程池优化，省下的内存可充分布置给 PHP-FPM 与 Redis；
+3. **重度依赖二进制 JSON 或对齐云厂商托管选 MySQL 8.0**：MySQL 8.0 的原生二进制 JSON 嵌套查询与局部就地更新性能优异；
+4. **生产环境选 MariaDB 必须严格认准 LTS（长期支持版）**：强烈推荐官方维护至 2028 年的 `MariaDB 10.11 LTS` 或维护至 2029 年的 `11.4 LTS`。**切勿追随滚动尝鲜版（如 short-lived 创新版）**。
 
 ---
 
@@ -136,7 +137,7 @@ flowchart TD
 > [!CAUTION]
 > **为什么必须彻底封禁并拒绝支持 CentOS 7.9？**
 > 1. **官方生命周期彻底终结（EOL）：** CentOS 7 已于 2024 年 6 月 30 日停服，官方 Yum 源全线失效，内核累积不可修复高危漏洞；
-> 2. **编译器版本严重断代（GCC 4.8.5）：** 现代 PHP 8.4/8.5 核心强依赖 C11 标准与现代 C++17 特性（要求 GCC ≥ 8.1），旧编译器在语法解析阶段即直接崩溃报错；
+> 2. **编译器版本严重断代（GCC 4.8.5）：** 现代 PHP 8.4/8.5/8.6 核心强依赖 C11 标准与现代 C++17 特性（要求 GCC ≥ 8.1），旧编译器在语法解析阶段即直接崩溃报错；
 > 3. **底层 C 运行库断代（glibc 2.17）：** 现代通用的 MySQL 8.0 社区二进制包、OpenSSL 3.5、jemalloc 均依赖 `glibc ≥ 2.28`，在 glibc 2.17 上会直接触发 `GLIBC_2.28 not found` 致命段错误；
 > 4. **底层基础加密库脱节：** CentOS 7 自带 OpenSSL 1.0.2 与 cURL 7.29，无法满足现代 TLS 1.3、HTTP/2/3 及 Argon2 / Sodium 加密算法的硬性基线。
 
@@ -244,14 +245,15 @@ mirror_fallback_links='https://mirror-backup.yourdomain.com'
 | 参数 | 取值范围 | 说明 |
 |---|---|---|
 | `--nginx_option` | `1~4` | `1`: Nginx, `2`: Tengine, `3`: OpenResty, `4`: Caddy |
-| `--php_option` | `1~2` | **`1`: PHP 8.4.27**，**`2`: PHP 8.5.12**（双安全基线，杜绝高危旧版） |
+| `--php_option` | `1~3` | **`1`: PHP 8.4.27**，**`2`: PHP 8.5.12**，**`3`: PHP 8.6.0**（现代安全基线，杜绝高危旧版） |
 | `--phpcache_option` | `1~2` | `1`: OPcache（强烈推荐），`2`: APCu |
 | `--php_extensions` | 字符串 | 常用扩展：`imagick`, `redis`, `memcached`, `fileinfo`, `swoole`, `mongodb`, `xdebug` |
-| `--db_option` | `1~16` | **`1`: MySQL 8.0**, **`5`: MariaDB 10.11 LTS**, **`16`: MariaDB 11.4 LTS**, `15`: MySQL 9.0 |
+| `--db_option` | `1~17` | **`1`: MySQL 8.0**, **`5`: MariaDB 10.11 LTS**, **`16`: MariaDB 11.4 LTS**, **`13`: PostgreSQL 18**, **`17`: PostgreSQL 19**, `15`: MySQL 9.0 |
 | `--dbinstallmethod` | `1~2` | `1`: 官方通用免编译二进制极速安装（推荐），`2`: 源码编译安装 |
 | `--dbrootpwd` | 字符串 | 指定数据库 root 初始密码 |
 | `--redis` | 标志开关 | 一并安装 Redis 服务端并配置 systemd 自启 |
 | `--phpmyadmin` | 标志开关 | 一并安装 phpMyAdmin Web 端图形管理工具 |
+| `--adminer` | 标志开关 | 一并部署 Adminer（支持 PostgreSQL/MySQL 的轻量单文件 Web 管理端） |
 | `--mphp_ver` | `84` / `85` | 安装第二个共存 PHP 版本（多版本共存部署） |
 
 ---
@@ -320,7 +322,13 @@ mirror_fallback_links='https://mirror-backup.yourdomain.com'
 ./security.sh --enable                    # 重新启用防护
 ./security.sh --uninstall                 # 彻底卸载防护规则
 
-# 2. 网站防篡改与木马隔离模块
+# 2. CDN / 反向代理真实访问 IP（支持全局 + 单站独立多 CDN 混用）
+./security.sh --realip-status                       # 查看全局与各站点真实 IP 生效状态
+./security.sh --realip-global cloudflare            # 全局启用 Cloudflare 真实 IP（自动同步官方 IP 段）
+./security.sh --realip-site domain.com edgeone      # 指定站点单独设置腾讯云 EdgeOne（支持不同站用不同 CDN）
+./security.sh --realip-sync-cf                      # 联网同步 Cloudflare 最新回源 IP 段
+
+# 3. 网站防篡改与木马隔离模块
 ./security.sh --tamper-lock domain.com    # 开启防篡改（核心配置只读锁定 + 上传目录木马隔离）
 ./security.sh --tamper-unlock domain.com 15 # 临时开启维护模式（解锁 15 分钟，到期自动重新加锁）
 ./security.sh --tamper-disable domain.com # 关闭指定站点的防篡改防护
@@ -576,8 +584,8 @@ tail -f /data/wwwlogs/nginx_error.log
 > 1. 执行 `./install.sh --mphp_ver 85` 部署共存版本 PHP 8.5；
 > 2. 使用 `./vhost.sh` 平滑切换测试站点无误后，再使用 `./uninstall.sh --mphp_ver 84` 清理旧版本。
 
-### Q3：为什么 PHP 8.4 与 8.5 共用一套底层安装逻辑？
-> **答：** 这是专为现代安全基线设计的模块化重构（`include/php-modern-common.sh`）。PHP 8.4 与 8.5 共享相同的现代 C11 构建标准、依赖库版本与安全加固参数，统一逻辑既能确保构建质量高度一致，也天然免疫历史上所有的已知核心 RCE 漏洞。
+### Q3：为什么 PHP 8.4、8.5 与 8.6 共用一套底层安装逻辑？
+> **答：** 这是专为现代安全基线设计的模块化重构（`include/php-modern-common.sh`）。PHP 8.4、8.5 与 8.6 共享相同的现代 C11 构建标准、依赖库版本与安全加固参数，统一逻辑既能确保构建质量高度一致，也天然免疫历史上所有的已知核心 RCE 漏洞。
 
 ### Q4：执行 install.sh 时提示 “Do you want to check md5sum? [y/n]”，应该选 y 还是 n？
 > **答：**
@@ -591,7 +599,7 @@ tail -f /data/wwwlogs/nginx_error.log
 
 ## 交流社群与联系方式
 
-欢迎加入 QQ 交流群，与众多一线运维和站长共同交流 LNMP 架构调优与 PHP 8.4/8.5 实践经验：
+欢迎加入 QQ 交流群，与众多一线运维和站长共同交流 LNMP 架构调优与 PHP 8.4/8.5/8.6 实践经验：
 
 - **WordPress 站长技术交流群**：`16966111`
 - **WooCommerce 跨境电商交流群**：`580246438`
@@ -606,7 +614,7 @@ tail -f /data/wwwlogs/nginx_error.log
 **QILNMP** is a streamlined, lightweight Linux LNMP automated deployment and maintenance suite forked from OneinStack.
 
 - **Streamlined Stack**: Removed Apache (LAMP) and Java (Tomcat/JDK) runtime components, focusing purely on high-performance Nginx;
-- **Dual Security Baselines**: Strictly locked to **PHP 8.4.27** and **PHP 8.5.12**, eliminating all legacy EOL PHP versions and known core vulnerabilities;
+- **Modern Security Baselines**: Strictly locked to **PHP 8.4.27**, **PHP 8.5.12**, and **PHP 8.6.0**, eliminating all legacy EOL PHP versions and known core vulnerabilities;
 - **Lightweight & Clean**: Shell-native automation with zero background daemon processes;
 - **Hardware-Aware Auto-Tuning**: Dynamically adapts Swap, PHP-FPM worker pools, OPcache, and MySQL InnoDB buffer pool size according to system resources (e.g. 2C4G, 4C8G, 8C16G);
 - **Production Database Advisory**: Clear selection metrics between MariaDB LTS (optimized for ≤4GB RAM & CMS) and MySQL 8.0 (native binary JSON & cloud RDS alignment);

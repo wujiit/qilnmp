@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <!--QILNMP_BASE-->
+  <title>QILNMP 安全防护中心</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+
+  <!-- 登录视图 -->
+  <main id="login-view" class="login-shell hidden">
+    <section class="login-card">
+      <div class="brand-row">
+        <span class="brand-icon" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+        </span>
+        <h1 class="login-title">QILNMP 安全管理面板</h1>
+      </div>
+      <p class="login-sub">请输入初始化时生成的随机账号与密码。连续输错 5 次将自动触发 Fail2ban 封禁当前 IP。</p>
+
+      <div id="login-error" class="alert alert-danger hidden"></div>
+
+      <form id="login-form">
+        <div class="field">
+          <label for="login-user">管理员账号</label>
+          <input id="login-user" class="input mono" type="text" autocomplete="username" required placeholder="例如 qadmin_xxxx">
+        </div>
+        <div class="field">
+          <label for="login-pass">登录密码</label>
+          <input id="login-pass" class="input mono" type="password" autocomplete="current-password" required placeholder="请输入登录密码">
+        </div>
+        <button id="login-submit" type="submit" class="btn btn-primary" style="width: 100%; margin-top: 6px;">安全登录</button>
+      </form>
+    </section>
+  </main>
+
+  <!-- 主控制台视图 -->
+  <div id="app-view" class="hidden">
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="topbar-left">
+          <span class="brand-icon" aria-hidden="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+          </span>
+          <h1 class="topbar-title">QILNMP 安全中心</h1>
+          <span id="top-cc-badge" class="badge">检测中</span>
+        </div>
+        <div class="topbar-right">
+          <span class="ip-pill" title="您当前连接面板的公网 IP">当前 IP: <span id="client-ip-text">-</span></span>
+          <button id="btn-allow-me" type="button" class="btn btn-sm">放行当前IP</button>
+          <button id="btn-refresh-all" type="button" class="btn btn-sm">刷新数据</button>
+          <button id="btn-logout" type="button" class="btn btn-sm">退出登录</button>
+        </div>
+      </div>
+    </header>
+
+    <main class="container">
+      <nav class="tabs" aria-label="安全功能导航">
+        <button type="button" class="tab-btn active" data-tab="overview">安全总览</button>
+        <button type="button" class="tab-btn" data-tab="cc">监控日志与防 CC</button>
+        <button type="button" class="tab-btn" data-tab="rules">自定义监控规则</button>
+        <button type="button" class="tab-btn" data-tab="waf">轻量 WAF 防护</button>
+        <button type="button" class="tab-btn" data-tab="tamper">路径防护与防篡改</button>
+        <button type="button" class="tab-btn" data-tab="ips">黑白名单管理</button>
+        <button type="button" class="tab-btn" data-tab="logs">拦截日志与面板安全</button>
+      </nav>
+
+      <!-- Tab 1: 安全总览 -->
+      <section id="tab-overview" class="tab-pane">
+        <div class="grid-4">
+          <div class="stat-card">
+            <div class="stat-label">防 CC / 自动拉黑</div>
+            <div class="stat-value"><span id="ov-cc-status">-</span></div>
+            <div class="stat-meta" id="ov-cc-meta">-</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">当前已封禁 IP</div>
+            <div class="stat-value num" id="ov-ban-count">0</div>
+            <div class="stat-meta">Fail2ban 与 Nginx 7层合计</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">网站防篡改保护</div>
+            <div class="stat-value num" id="ov-tamper-count">0 / 0</div>
+            <div class="stat-meta">核心文件只读锁 + 木马隔离</div>
+          </div>
+          <div class="stat-card">
+            <div class="stat-label">CDN 真实访问 IP</div>
+            <div class="stat-value" id="ov-realip-status">-</div>
+            <div class="stat-meta" id="ov-realip-meta">-</div>
+          </div>
+        </div>
+
+        <div id="ov-accesslog-warn" class="alert alert-warn hidden"></div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">一键防御开关与工作原理</h2>
+            <div class="actions-cell">
+              <span id="ov-waf-badge" class="badge">轻量 WAF: 未启用</span>
+              <button id="btn-toggle-cc" type="button" class="btn btn-primary">开启防 CC</button>
+            </div>
+          </div>
+          <p class="card-desc">
+            基础防护分两步：第一层由 Nginx 对超出频率的请求返回 <span class="mono">429</span> 限速；第二层由 Fail2ban 读取监控日志，对持续恶意刷站的 IP 自动拉黑并联动防火墙阻断。
+          </p>
+          <div class="alert alert-info" style="margin-bottom: 0;">
+            建议操作顺序：如站点前方使用了 Cloudflare / 阿里云 / 腾讯云 CDN，请先在【路径防护与防篡改】中配置真实访问 IP，并点击右上角【放行当前IP】，再开启防 CC。
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">服务器轻量资源概览</h2>
+              <div class="field-hint" style="margin-top: 2px;">仅在打开面板或点击右上角「刷新数据」时按需直读系统状态，无后台定时轮询开销。</div>
+            </div>
+            <span id="res-uptime-badge" class="badge">采集时间: -</span>
+          </div>
+          <div class="res-grid">
+            <div class="res-item">
+              <div class="res-head">
+                <span>系统内存占用</span>
+                <span id="res-mem-pct" class="mono">-</span>
+              </div>
+              <div id="res-mem-val" class="res-val num">-</div>
+              <div class="res-bar-track"><div id="res-mem-bar" class="res-bar-fill" style="width: 0%;"></div></div>
+              <div id="res-mem-meta" class="stat-meta">-</div>
+            </div>
+            <div class="res-item">
+              <div class="res-head">
+                <span>系统负载 (Load)</span>
+                <span id="res-load-badge" class="badge">-</span>
+              </div>
+              <div id="res-load-val" class="res-val num">-</div>
+              <div id="res-load-meta" class="stat-meta">-</div>
+            </div>
+            <div class="res-item">
+              <div class="res-head">
+                <span>磁盘空间使用</span>
+                <span id="res-disk-pct" class="mono">-</span>
+              </div>
+              <div id="res-disk-val" class="res-val num">-</div>
+              <div class="res-bar-track"><div id="res-disk-bar" class="res-bar-fill" style="width: 0%;"></div></div>
+              <div id="res-disk-meta" class="stat-meta">-</div>
+            </div>
+            <div class="res-item">
+              <div class="res-head">
+                <span>核心服务进程内存</span>
+                <span class="mono">VmRSS</span>
+              </div>
+              <div id="res-proc-val" class="res-val num">-</div>
+              <div id="res-proc-meta" class="stat-meta">-</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">服务器安全基线一键体检（只读扫描）</h2>
+              <div class="field-hint" style="margin-top: 2px;">检查 PHP 高危命令函数、allow_url_include、open_basedir 隔离、站点 .git/.env 防泄露与 CDN 防绕过覆盖情况。</div>
+            </div>
+            <div class="actions-cell">
+              <span id="audit-score-badge" class="badge hidden">-</span>
+              <button id="btn-run-audit" type="button" class="btn btn-primary">一键安全体检</button>
+            </div>
+          </div>
+          <div id="audit-summary-text" class="card-desc">点击右侧「一键安全体检」按需执行只读检查（平时不在后台运行，零持续消耗）。</div>
+          <div id="audit-items-wrap" class="audit-list"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">最近访问热点排障（按需分析）</h2>
+              <div class="field-hint" style="margin-top: 2px;">仅点击「分析请求热点」时读取目标日志尾部 N 条记录，定位高耗资源的 IP、路径与 UA（平时 0 磁盘开销）。</div>
+            </div>
+            <div class="actions-cell">
+              <select id="hotspot-log-select" class="select mono" style="min-width: 220px; width: auto;"></select>
+              <select id="hotspot-lines-select" class="select" style="min-width: 110px; width: auto;">
+                <option value="1000">最近 1000 条</option>
+                <option value="2000" selected>最近 2000 条</option>
+                <option value="5000">最近 5000 条</option>
+              </select>
+              <button id="btn-run-hotspots" type="button" class="btn btn-primary">分析请求热点</button>
+            </div>
+          </div>
+          <div id="hotspot-summary-text" class="card-desc">当 CPU 负载或 PHP-FPM 内存升高时，选定对应站点日志点击右上角按钮即可排查。</div>
+          <div id="hotspot-result" class="hidden">
+            <div id="hotspot-status-pills" class="hotspot-pills"></div>
+            <div class="grid-2">
+              <div>
+                <h3 class="hotspot-subhead">Top 来源 IP</h3>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>来源 IP</th>
+                        <th>请求数 / 异常</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="hotspot-ips-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+              <div>
+                <h3 class="hotspot-subhead">Top 请求路径 (URI)</h3>
+                <div class="table-wrap">
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>请求路径</th>
+                        <th>次数</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="hotspot-uris-tbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+            <div style="margin-top: 14px;">
+              <h3 class="hotspot-subhead">Top User-Agent（可快速追加至轻量 WAF 黑名单）</h3>
+              <div class="table-wrap">
+                <table>
+                  <thead>
+                    <tr>
+                      <th>User-Agent</th>
+                      <th>次数</th>
+                    </tr>
+                  </thead>
+                  <tbody id="hotspot-uas-tbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab 2: 监控日志与防 CC -->
+      <section id="tab-cc" class="tab-pane hidden">
+        <form id="cc-settings-form" class="card">
+          <div class="card-head">
+            <h2 class="card-title">监控日志路径与自动拉黑参数</h2>
+            <button id="btn-save-cc" type="submit" class="btn btn-primary">保存并生效</button>
+          </div>
+          <p class="card-desc">调整 Nginx 限流阈值、Fail2ban 监控的日志文件以及自动拉黑条件。保存后如防 CC 已开启，将自动校验并平滑重载。</p>
+
+          <div class="field">
+            <label for="cc-logpath">要监控的访问日志路径（支持通配符或多路径空格分隔）</label>
+            <input id="cc-logpath" class="input mono" type="text" required placeholder="/data/wwwlogs/*nginx.log">
+            <div class="field-hint">点击下方检测到的服务器日志文件可快速填入：</div>
+            <div id="cc-avail-logs" class="preset-row"></div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="cc-rate">单 IP 全局限流速率</label>
+              <input id="cc-rate" class="input mono" type="text" required placeholder="15r/s">
+              <div class="field-hint">格式如 <span class="mono">15r/s</span>（每秒 15 次）或 <span class="mono">60r/m</span></div>
+            </div>
+            <div class="field">
+              <label for="cc-burst">突发请求缓冲数 (burst)</label>
+              <input id="cc-burst" class="input num" type="number" min="1" max="10000" required>
+              <div class="field-hint">允许正常页面瞬间并发加载的资源数，建议 20–50</div>
+            </div>
+            <div class="field">
+              <label for="cc-conn">单 IP 最大并发连接数</label>
+              <input id="cc-conn" class="input num" type="number" min="1" max="10000" required>
+              <div class="field-hint">同时保持的最大连接数，超过返回 429</div>
+            </div>
+
+            <div class="field">
+              <label for="cc-findtime">异常统计窗口（秒）</label>
+              <input id="cc-findtime" class="input num" type="number" min="5" max="86400" required>
+              <div class="field-hint">在多少秒内累计触发限速</div>
+            </div>
+            <div class="field">
+              <label for="cc-maxretry">触发自动拉黑次数</label>
+              <input id="cc-maxretry" class="input num" type="number" min="1" max="10000" required>
+              <div class="field-hint">窗口内累计出现多少次 429 后立即拉黑该 IP</div>
+            </div>
+            <div class="field">
+              <label for="cc-bantime">拉黑封禁时长（秒，-1 为永久）</label>
+              <input id="cc-bantime" class="input num" type="number" min="-1" max="31536000" required>
+              <div class="preset-row">
+                <button type="button" class="btn btn-sm bantime-preset" data-sec="600">10分钟</button>
+                <button type="button" class="btn btn-sm bantime-preset" data-sec="3600">1小时</button>
+                <button type="button" class="btn btn-sm bantime-preset" data-sec="86400">24小时</button>
+                <button type="button" class="btn btn-sm bantime-preset" data-sec="-1">永久</button>
+              </div>
+            </div>
+          </div>
+
+          <hr style="border: none; border-top: 1px solid var(--border); margin: 16px 0;">
+
+          <div class="card-head" style="margin-bottom: 8px;">
+            <h3 class="card-title">高敏路径单独严格限速（可选）</h3>
+          </div>
+          <p class="card-desc">对登录页、后台入口、接口路径设置比全站更严格的频率限制，防止暴力撞库。</p>
+          <div class="form-grid">
+            <div class="field" style="grid-column: span 1;">
+              <label for="cc-sensitive-paths">敏感路径列表（逗号分隔）</label>
+              <input id="cc-sensitive-paths" class="input mono" type="text" placeholder="/wp-login.php,/admin,/xmlrpc.php">
+              <div class="field-hint">留空表示不启用单独路径限速</div>
+            </div>
+            <div class="field">
+              <label for="cc-sensitive-rate">敏感路径限速</label>
+              <input id="cc-sensitive-rate" class="input mono" type="text" placeholder="3r/s">
+            </div>
+            <div class="field">
+              <label for="cc-sensitive-burst">敏感路径缓冲数</label>
+              <input id="cc-sensitive-burst" class="input num" type="number" min="1" max="1000">
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 3: 路径防护与防篡改 -->
+      <section id="tab-tamper" class="tab-pane hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">静态与上传隔离路径设置（防木马）</h2>
+            <button id="btn-save-tamper-dirs" type="button" class="btn btn-primary">保存路径规则</button>
+          </div>
+          <p class="card-desc">在开启防篡改的站点中，以下目录允许正常上传图片附件，但严禁执行任何 PHP / Shell / Python 等脚本（直接返回 403）。</p>
+          <div class="field" style="margin-bottom: 0;">
+            <label for="tamper-dirs-input">隔离目录列表（逗号分隔相对路径）</label>
+            <input id="tamper-dirs-input" class="input mono" type="text" placeholder="wp-content/uploads,uploads,upload,attachment,attachments,static,data/attachment,runtime">
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">站点防篡改状态管理</h2>
+          </div>
+          <div id="tamper-sites-wrap" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>站点域名</th>
+                  <th>网站目录</th>
+                  <th>上传目录隔离</th>
+                  <th>核心只读锁</th>
+                  <th>维护模式</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="tamper-sites-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <form id="realip-form" class="card">
+          <div class="card-head">
+            <h2 class="card-title">CDN / 反向代理真实访问 IP 配置</h2>
+            <button id="btn-save-realip" type="submit" class="btn btn-primary">应用真实 IP</button>
+          </div>
+          <p class="card-desc">如网站接入了 CDN，务必配置真实 IP，否则防 CC 会误将 CDN 回源节点 IP 拉黑。</p>
+          <div class="form-grid">
+            <div class="field">
+              <label for="realip-scope">生效范围</label>
+              <select id="realip-scope" class="select">
+                <option value="global">全站全局生效 (nginx.conf)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="realip-provider">CDN / 代理类型</label>
+              <select id="realip-provider" class="select">
+                <option value="off">关闭 / 默认直连</option>
+                <option value="cloudflare">Cloudflare</option>
+                <option value="edgeone">腾讯云 EdgeOne</option>
+                <option value="aliyun">阿里云 CDN / ESA</option>
+                <option value="tencent">腾讯云 CDN</option>
+                <option value="custom">自定义 CDN / 反代 IP</option>
+                <option value="compat">通用兼容模式 (0.0.0.0/0)</option>
+                <option value="direct">单站直连覆盖 (仅单站可选)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="realip-header">真实 IP 请求头（可选）</label>
+              <input id="realip-header" class="input mono" type="text" placeholder="如 CF-Connecting-IP 或 X-Forwarded-For">
+            </div>
+          </div>
+          <div class="field" style="margin-bottom: 0;">
+            <label for="realip-ips">可信回源 IP / 网段（自定义模式必填；支持多行批量粘贴）</label>
+            <textarea id="realip-ips" class="textarea mono" rows="4" placeholder="支持换行、逗号或空格分隔批量粘贴 IP / CIDR 网段，例如：&#10;1.2.3.4&#10;10.0.0.0/8&#10;2400:cb00::/32"></textarea>
+            <div class="field-hint">填入 EdgeOne / 阿里云 / 腾讯云 CDN 官方回源 IP 段或自建反代 IP 后，即可在下方开启「仅 CDN 回源锁定」。</div>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">按站点 CDN 回源防绕过（仅允许可信 CDN IP 访问）</h2>
+          </div>
+          <p class="card-desc">开启后，非可信 CDN 回源 IP（或白名单外 IP）直接请求源站将返回 403，不会影响同台服务器上的其他直连站。需先在上方为对应站点或全局配好 Cloudflare / 具体 CDN 网段。</p>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>站点域名</th>
+                  <th>可信 CDN 网段状态</th>
+                  <th>回源锁定状态</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="cdn-only-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">按需 Webshell 与近期篡改 PHP 快扫（只读检测）</h2>
+              <div class="field-hint" style="margin-top: 2px;">仅点击时扫描隔离上传目录中的 PHP 文件及近期新增/变动的后门混淆特征；仅报告不自动删改文件，平时 0 后台消耗。</div>
+            </div>
+            <div class="actions-cell">
+              <select id="webshell-site-select" class="select mono" style="min-width: 170px; width: auto;">
+                <option value="all">全部本地站点</option>
+              </select>
+              <select id="webshell-days-select" class="select" style="min-width: 105px; width: auto;">
+                <option value="1">近 1 天</option>
+                <option value="7" selected>近 7 天</option>
+                <option value="30">近 30 天</option>
+              </select>
+              <button id="btn-run-webshell-scan" type="button" class="btn btn-primary">开始只读快扫</button>
+            </div>
+          </div>
+          <div id="webshell-scan-summary" class="card-desc">建议在维护窗口结束、插件/主题更新后，或怀疑被植入后门时点击扫描一次。</div>
+          <div id="webshell-findings-wrap" class="audit-list"></div>
+        </div>
+      </section>
+
+      <!-- Tab 4: 黑白名单管理 -->
+      <section id="tab-ips" class="tab-pane hidden">
+        <div class="grid-2">
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">白名单（免拉黑 IP / 网段）</h2>
+            </div>
+            <p class="card-desc">白名单内的 IP 不会被 Fail2ban 拉黑；加入单个 IP 时会自动解除其当前封禁状态。</p>
+            <div class="input-row" style="margin-bottom: 12px;">
+              <input id="wl-input" class="input mono" type="text" placeholder="输入 IP 或 CIDR，如 1.2.3.4 或 10.0.0.0/8">
+              <button id="btn-wl-add" type="button" class="btn btn-primary">加入白名单</button>
+            </div>
+            <div id="wl-chips" class="chip-list"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2 class="card-title">手动拉黑恶意 IP</h2>
+            </div>
+            <p class="card-desc">发现异常扫描或攻击 IP 时，可直接加入 Nginx 7 层封禁与 Fail2ban 监狱立即阻断。</p>
+            <div class="input-row">
+              <input id="ban-input" class="input mono" type="text" placeholder="输入单个 IPv4 或 IPv6 地址">
+              <button id="btn-ban-ip" type="button" class="btn btn-danger">立即拉黑</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+              <h2 class="card-title">当前被封禁 IP 列表（小黑屋）</h2>
+              <span id="ban-total-badge" class="badge num">共 0 条</span>
+            </div>
+            <div class="input-row" style="flex: 0 1 auto;">
+              <input id="ban-search-input" class="input mono" type="text" placeholder="搜索 IP 或规则名 (如 nginx-login)" style="min-width: 220px;">
+              <select id="ban-page-size" class="select" style="width: auto; min-width: 96px;">
+                <option value="20" selected>20 条/页</option>
+                <option value="50">50 条/页</option>
+                <option value="100">100 条/页</option>
+              </select>
+            </div>
+          </div>
+          <div id="banned-ips-wrap" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>被封禁 IP</th>
+                  <th>封禁来源</th>
+                  <th>封禁时间</th>
+                  <th>归属地 / 运营商</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="banned-ips-tbody"></tbody>
+            </table>
+          </div>
+          <div id="ban-pagination" class="pagination hidden">
+            <span id="ban-page-info" class="pagination-info num">第 1 / 1 页</span>
+            <div class="pagination-actions">
+              <button id="btn-ban-prev" type="button" class="btn btn-sm">上一页</button>
+              <button id="btn-ban-next" type="button" class="btn btn-sm">下一页</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: 自定义监控规则 -->
+      <section id="tab-rules" class="tab-pane hidden">
+        <form id="custom-rule-form" class="card">
+          <div class="card-head">
+            <h2 class="card-title">创建 / 编辑自定义路径监控规则</h2>
+            <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+              <button id="btn-rule-reset" type="button" class="btn btn-sm">清空重填</button>
+              <button id="btn-rule-save" type="submit" class="btn btn-primary">保存并生效</button>
+            </div>
+          </div>
+          <p class="card-desc">针对不同网站或不同路径创建独立的 Fail2ban 监控规则（如后台防爆破、敏感文件扫描陷阱、接口防采集），无需受限流 429 限制，命中即计数拉黑。</p>
+
+          <div class="field">
+            <label>常用规则一键填充（可按需修改后保存）：</label>
+            <div class="preset-row">
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="login">WordPress / 后台防爆破</button>
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scan">敏感文件扫描陷阱 (.env/.git)</button>
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scan404">全站 404/403 泛扫防护</button>
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scraper">高频接口 / 搜索采集防护</button>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="rule-id">规则 ID（英文标识）</label>
+              <input id="rule-id" class="input mono" type="text" required pattern="[a-z0-9][a-z0-9_-]{1,30}" placeholder="如 wp-login">
+              <div class="field-hint">仅限小写字母、数字、- 和 _（2-31 位），相同 ID 保存即覆盖更新</div>
+            </div>
+            <div class="field">
+              <label for="rule-name">规则备注名称</label>
+              <input id="rule-name" class="input" type="text" required maxlength="48" placeholder="如 博客后台防爆破">
+            </div>
+            <div class="field">
+              <label for="rule-method">匹配请求方法</label>
+              <select id="rule-method" class="select">
+                <option value="ALL">全部方法 (ALL)</option>
+                <option value="POST">仅 POST（适合登录爆破）</option>
+                <option value="GET">仅 GET（适合扫描/采集）</option>
+              </select>
+            </div>
+
+            <div class="field" style="grid-column: span 2;">
+              <label for="rule-paths">监控的 URI 路径（多个用逗号分隔，留空或填 * 匹配全站）</label>
+              <input id="rule-paths" class="input mono" type="text" placeholder="/wp-login.php,/admin 或留空/* 匹配全站">
+              <div class="field-hint">填写路径须以 <span class="mono">/</span> 开头（如 <span class="mono">/.env,/admin</span>）；留空或填 <span class="mono">*</span> 表示全站任意路径（配合状态码 <span class="mono">403,404</span> 可防泛扫且不占用额外 Nginx 内存）</div>
+            </div>
+            <div class="field">
+              <label for="rule-status">匹配 HTTP 状态码</label>
+              <input id="rule-status" class="input mono" type="text" value="ANY" placeholder="ANY 或 403,404">
+              <div class="field-hint">填 <span class="mono">ANY</span> 表示不限状态码，或填 <span class="mono">403,404</span></div>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="rule-logpath">监控的日志文件（可选择单个站点日志或全站通配符）</label>
+            <input id="rule-logpath" class="input mono" type="text" required placeholder="/data/wwwlogs/*nginx.log">
+            <div id="rule-avail-logs" class="preset-row"></div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="rule-findtime">统计窗口（秒）</label>
+              <input id="rule-findtime" class="input num" type="number" min="5" max="86400" value="60" required>
+            </div>
+            <div class="field">
+              <label for="rule-maxretry">触发拉黑次数</label>
+              <input id="rule-maxretry" class="input num" type="number" min="1" max="10000" value="5" required>
+            </div>
+            <div class="field">
+              <label for="rule-bantime">封禁时长（秒，-1 为永久）</label>
+              <input id="rule-bantime" class="input num" type="number" min="-1" max="31536000" value="3600" required>
+            </div>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="rule-ban-mode">封禁执行方式</label>
+              <select id="rule-ban-mode" class="select">
+                <option value="auto">自动适配 (直连走防火墙，CDN 自动双层联动)</option>
+                <option value="both">强制双层 (防火墙 + Nginx 7层)</option>
+                <option value="firewall">仅系统防火墙</option>
+                <option value="nginx">仅 Nginx 7层封禁</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-ignore-bots">搜索引擎 / AI 爬虫处理</label>
+              <select id="rule-ignore-bots" class="select">
+                <option value="1">跳过主流搜索与正规 AI 爬虫</option>
+                <option value="0">不跳过（全部严格匹配拉黑）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-enabled">保存后状态</label>
+              <select id="rule-enabled" class="select">
+                <option value="1">立即启用监控</option>
+                <option value="0">仅保存暂不启用</option>
+              </select>
+            </div>
+          </div>
+        </form>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">已创建的自定义规则列表</h2>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>规则 ID / 名称</th>
+                  <th>监控日志</th>
+                  <th>匹配条件</th>
+                  <th>阈值 / 封禁</th>
+                  <th>状态 (已封)</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="custom-rules-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">服务器已加载的全部 Fail2ban 规则（含外部与系统自带）</h2>
+              <div class="field-hint" style="margin-top: 2px;">自动扫描 <span class="mono">/etc/fail2ban/jail.local</span>、<span class="mono">jail.d/*</span> 与运行中的 Fail2ban 规则（含系统自带及外部创建的规则），点击「查看规则与正则」可查看配置明细。</div>
+            </div>
+            <span id="system-f2b-badge" class="badge num">共 0 条</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Jail 规则名</th>
+                  <th>规则来源 / 配置文件</th>
+                  <th>Filter / 监控日志</th>
+                  <th>阈值 / 封禁</th>
+                  <th>状态 (当前封禁)</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="system-f2b-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tab: 轻量 WAF 防护 -->
+      <section id="tab-waf" class="tab-pane hidden">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2 class="card-title">轻量 Nginx 规则防护 (无需重编 Nginx)</h2>
+              <div class="field-hint" style="margin-top: 2px;">在请求到达 PHP / 应用后端前识别敏感文件探测、恶意扫描器、URL/Query 注入与目录穿越特征，支持观察模式无痛试跑。</div>
+            </div>
+            <div class="actions-cell">
+              <span id="waf-status-badge" class="badge badge-warn">未启用</span>
+              <button id="btn-waf-view-logs" type="button" class="btn btn-sm">查看命中日志</button>
+              <button id="btn-toggle-waf" type="button" class="btn btn-primary">开启 WAF</button>
+            </div>
+          </div>
+          <div id="waf-meta-hint" class="alert alert-info" style="margin-bottom: 0;">
+            推荐流程：首次开启建议先保持【观察模式】观察日志有无误报，确认正常后切换为【403 拦截模式】并联动 Fail2ban 自动拉黑。
+          </div>
+        </div>
+
+        <form id="waf-settings-form" class="card">
+          <div class="card-head">
+            <h2 class="card-title">WAF 拦截规则与联动参数</h2>
+            <button id="btn-save-waf" type="submit" class="btn btn-primary">保存并应用</button>
+          </div>
+
+          <div class="form-grid">
+            <div class="field">
+              <label for="waf-mode">运行模式</label>
+              <select id="waf-mode" class="select">
+                <option value="observe">观察模式（仅写入 WAF 日志，不返回 403）</option>
+                <option value="block">403 拦截模式（阻断恶意请求）</option>
+              </select>
+              <div class="field-hint">观察模式下不会触发 Fail2ban 封禁</div>
+            </div>
+            <div class="field">
+              <label for="waf-f2b-enabled">Fail2ban 自动联动拉黑</label>
+              <select id="waf-f2b-enabled" class="select">
+                <option value="1">开启（仅拦截模式下连续命中生效）</option>
+                <option value="0">关闭（只返回 403，不封禁 IP）</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="waf-ban-mode">封禁执行方式</label>
+              <select id="waf-ban-mode" class="select">
+                <option value="auto">自动适配 (直连走防火墙，CDN 自动双层联动)</option>
+                <option value="both">强制双层 (防火墙 + Nginx 7层)</option>
+                <option value="firewall">仅系统防火墙</option>
+                <option value="nginx">仅 Nginx 7层封禁</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>基础防护子规则开关</label>
+            <div class="waf-check-grid">
+              <label class="waf-check-item" for="waf-probes">
+                <input id="waf-probes" type="checkbox" checked>
+                <span>
+                  <strong>敏感文件与备份探测</strong>
+                  <small class="field-hint">拦截 /.env、/.git、/.svn、.sql、.bak、wp-config 备份等扫描</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-scanners">
+                <input id="waf-scanners" type="checkbox" checked>
+                <span>
+                  <strong>扫描器 UA 与危险方法</strong>
+                  <small class="field-hint">拦截 sqlmap、nikto、nmap、masscan、dirbuster 等及 TRACE/TRACK</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-injection">
+                <input id="waf-injection" type="checkbox" checked>
+                <span>
+                  <strong>URL / Query 注入特征</strong>
+                  <small class="field-hint">拦截 ../ 目录穿越、php://、union select、sleep()、&lt;script 等</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-headers">
+                <input id="waf-headers" type="checkbox" checked>
+                <span>
+                  <strong>HTTP 安全响应头加固</strong>
+                  <small class="field-hint">附加 nosniff、X-Frame-Options: SAMEORIGIN、Referrer-Policy</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-empty-ua">
+                <input id="waf-empty-ua" type="checkbox">
+                <span>
+                  <strong>拦截空 User-Agent 请求</strong>
+                  <small class="field-hint">屏蔽未携带 UA 头的简易爬虫/脚本探测（请确认自有监控或回调请求已带 UA）</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-xmlrpc">
+                <input id="waf-xmlrpc" type="checkbox">
+                <span>
+                  <strong>拦截 WordPress xmlrpc.php</strong>
+                  <small class="field-hint">阻断 /xmlrpc.php 暴力验证与 Pingback 放大（如用 Jetpack/客户端离线发布请勿勾选）</small>
+                </span>
+              </label>
+              <label class="waf-check-item" for="waf-wp-enum">
+                <input id="waf-wp-enum" type="checkbox">
+                <span>
+                  <strong>防 WordPress 用户名枚举</strong>
+                  <small class="field-hint">拦截 ?author=N 及 /wp-json/wp/v2/users 探测（不受 /wp-json/ 免检绕过，/wp-admin/ 仍放行）</small>
+                </span>
+              </label>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="waf-custom-uas">自定义屏蔽 User-Agent（逗号或换行分隔关键字）</label>
+              <textarea id="waf-custom-uas" class="input mono" rows="3" placeholder="例如 Bytespider,GPTBot,SemrushBot,MJ12bot"></textarea>
+              <div class="field-hint">基于 Nginx <span class="mono">map</span> 匹配，零共享内存开销；不区分大小写，留空则不启用</div>
+            </div>
+            <div class="field">
+              <label for="waf-custom-referers">自定义屏蔽 Referer 来源（逗号或换行分隔域名/关键字）</label>
+              <textarea id="waf-custom-referers" class="input mono" rows="3" placeholder="例如 bad-spam.example,pirate-site.net"></textarea>
+              <div class="field-hint">拦截携带指定恶意来源或采集站 Referer 的请求，留空则不启用</div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <div class="field">
+              <label for="waf-exclude-paths">免检 URI 路径前缀（逗号分隔）</label>
+              <input id="waf-exclude-paths" class="input mono" type="text" placeholder="/wp-admin/,/wp-json/">
+              <div class="field-hint">证书续签路径 <span class="mono">/.well-known/</span> 系统始终免检；WordPress 后台富文本建议保留排除</div>
+            </div>
+            <div class="field">
+              <label for="waf-exempt-sites">免检站点域名（逗号分隔，可点击快速追加）</label>
+              <input id="waf-exempt-sites" class="input mono" type="text" placeholder="例如 ai.example.com">
+              <div id="waf-site-chips" class="preset-row" style="margin-top: 6px; margin-bottom: 0;"></div>
+            </div>
+          </div>
+
+          <div class="form-grid" style="margin-bottom: 0;">
+            <div class="field" style="margin-bottom: 0;">
+              <label for="waf-findtime">联动检测窗口（秒）</label>
+              <input id="waf-findtime" class="input num" type="number" min="5" max="86400" value="60">
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label for="waf-maxretry">触发拉黑次数</label>
+              <input id="waf-maxretry" class="input num" type="number" min="1" max="10000" value="3">
+            </div>
+            <div class="field" style="margin-bottom: 0;">
+              <label for="waf-bantime">封禁时长（秒，-1 为永久）</label>
+              <input id="waf-bantime" class="input num" type="number" min="-1" max="31536000" value="3600">
+            </div>
+          </div>
+        </form>
+      </section>
+
+      <!-- Tab 5: 拦截日志与面板安全 -->
+      <section id="tab-logs" class="tab-pane hidden">
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">安全防御与拦截日志看板</h2>
+            <div class="input-row" style="flex: 0 1 auto;">
+              <select id="log-type-select" class="select" style="min-width: 180px;">
+                <option value="ban">Fail2ban 自动拉黑记录</option>
+                <option value="waf">轻量 WAF 命中与观察日志</option>
+                <option value="audit">安全操作审计日志</option>
+                <option value="403">木马脚本 403 拦截记录</option>
+                <option value="panel_auth">Web 面板认证与探测日志</option>
+              </select>
+              <input id="log-query" class="input mono" type="text" placeholder="按 IP 或关键词过滤" style="min-width: 180px;">
+              <button id="btn-load-logs" type="button" class="btn">查询刷新</button>
+            </div>
+          </div>
+          <div id="log-meta" class="card-desc">加载中...</div>
+          <pre id="log-box" class="log-box">暂无记录</pre>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2 class="card-title">Web 面板自身安全设置</h2>
+            <span id="panel-timer-badge" class="badge hidden"></span>
+          </div>
+          <p class="card-desc">为了防止安全面板被公网长期暴露或扫描，你可以随时切换监听模式、设置临时开启倒计时、或重置安全入口地址与登录密码。</p>
+
+          <div class="grid-2">
+            <div>
+              <div class="field">
+                <label>监听模式（公网 0.0.0.0 vs 仅本机 127.0.0.1）</label>
+                <div class="input-row">
+                  <button id="btn-bind-public" type="button" class="btn">公网访问 (随机入口+HTTPS)</button>
+                  <button id="btn-bind-local" type="button" class="btn">仅本机 127.0.0.1 (SSH隧道)</button>
+                </div>
+                <div class="field-hint" id="panel-bind-hint">当前监听：-</div>
+              </div>
+
+              <div class="field">
+                <label>限时开启 / 立即关闭面板</label>
+                <div class="input-row">
+                  <button type="button" class="btn panel-timer-btn" data-min="30">30分钟后关闭</button>
+                  <button type="button" class="btn panel-timer-btn" data-min="60">60分钟后关闭</button>
+                  <button type="button" class="btn panel-timer-btn" data-min="0">设为常驻</button>
+                  <button id="btn-panel-disable" type="button" class="btn btn-warn">立即关闭面板</button>
+                </div>
+              </div>
+
+              <div class="field">
+                <label for="panel-port-input">面板端口 (1024-65535)</label>
+                <div class="input-row">
+                  <input id="panel-port-input" class="input num" type="number" min="1024" max="65535">
+                  <button id="btn-panel-port" type="button" class="btn">修改端口</button>
+                </div>
+              </div>
+            </div>
+
+            <div>
+              <div class="field">
+                <label>随机安全入口路径</label>
+                <div class="input-row">
+                  <input id="panel-entry-display" class="input mono" type="text" readonly>
+                  <button id="btn-reset-entry" type="button" class="btn btn-warn">重置入口路径</button>
+                </div>
+                <div class="field-hint">重置后旧地址立刻返回 404，请保存新地址再关闭页面。</div>
+              </div>
+
+              <form id="panel-pw-form">
+                <div class="field">
+                  <label for="pw-cur">修改管理员登录密码</label>
+                  <input id="pw-cur" class="input mono" type="password" required placeholder="输入当前密码" style="margin-bottom: 8px;">
+                  <div class="input-row">
+                    <input id="pw-new" class="input mono" type="password" required minlength="10" placeholder="输入新密码（至少 10 位）">
+                    <button id="btn-save-pw" type="submit" class="btn btn-primary">修改密码</button>
+                  </div>
+                </div>
+              </form>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- IP 触发详情弹窗 -->
+  <div id="ip-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="ipd-title">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h2 id="ipd-title" class="modal-title mono">-</h2>
+          <div id="ipd-subtitle" class="field-hint" style="margin-top: 2px;">加载中...</div>
+        </div>
+        <button id="ipd-close" type="button" class="btn btn-sm">关闭</button>
+      </div>
+      <div class="modal-toolbar">
+        <span id="ipd-geo" class="badge">归属地未查询</span>
+        <div class="modal-toolbar-actions">
+          <button id="ipd-btn-lookup" type="button" class="btn btn-sm">查询归属</button>
+          <button id="ipd-btn-whitelist" type="button" class="btn btn-sm btn-primary">放行加白</button>
+          <button id="ipd-btn-unban" type="button" class="btn btn-sm btn-warn">解封 IP</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="detail-section">
+          <h3 class="detail-heading">触发原因分析</h3>
+          <ul id="ipd-reasons" class="reason-list"></ul>
+        </div>
+        <div class="detail-section">
+          <h3 class="detail-heading">Fail2ban 动作记录</h3>
+          <pre id="ipd-f2b-events" class="log-box" style="max-height: 160px;">加载中...</pre>
+        </div>
+        <div class="detail-section" style="margin-bottom: 0;">
+          <h3 class="detail-heading">近期触发的原始请求现场（日志末尾匹配）</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>日志来源</th>
+                  <th>请求方法与路径</th>
+                  <th>状态码</th>
+                  <th>User-Agent</th>
+                </tr>
+              </thead>
+              <tbody id="ipd-requests-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- Fail2ban 规则详情与正则弹窗 -->
+  <div id="jail-detail-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="jd-title">
+    <div class="modal-panel">
+      <div class="modal-head">
+        <div>
+          <h2 id="jd-title" class="modal-title mono">-</h2>
+          <div id="jd-subtitle" class="field-hint" style="margin-top: 2px;">加载中...</div>
+        </div>
+        <div class="actions-cell">
+          <button id="jd-btn-filter-ips" type="button" class="btn btn-sm btn-primary">在黑名单筛选此规则 IP</button>
+          <button id="jd-close" type="button" class="btn btn-sm">关闭</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <div class="detail-section">
+          <h3 class="detail-heading">实时计数与关键参数</h3>
+          <div id="jd-meta-box" class="card-desc" style="margin-bottom: 0;">加载中...</div>
+        </div>
+        <div class="detail-section">
+          <h3 class="detail-heading">匹配触发正则 (failregex / ignoreregex)</h3>
+          <pre id="jd-failregex" class="log-box" style="max-height: 200px;">加载中...</pre>
+        </div>
+        <div class="detail-section">
+          <h3 class="detail-heading">Jail 配置原文</h3>
+          <pre id="jd-jail-raw" class="log-box" style="max-height: 180px;">加载中...</pre>
+        </div>
+        <div class="detail-section" style="margin-bottom: 0;">
+          <h3 class="detail-heading">Filter 配置原文 (<span class="mono">/etc/fail2ban/filter.d/</span>)</h3>
+          <pre id="jd-filter-raw" class="log-box" style="max-height: 200px;">加载中...</pre>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
+
+  <script src="static/app.js"></script>
+</body>
+</html>

@@ -60,16 +60,141 @@ QILNMP_tamper_summary() {
 QILNMP_tamper_get_webroot() {
   local domain="$1"
   local vhost_conf="${web_install_dir}/conf/vhost/${domain}.conf"
+  local fallback_dir="${wwwroot_dir}/${domain}"
   local webroot=""
 
-  if [ -f "${vhost_conf}" ]; then
-    webroot=$(grep -E '^[[:space:]]*root[[:space:]]+' "${vhost_conf}" | head -1 | awk '{print $2}' | tr -d ';')
+  if [ -f "${vhost_conf}" ] && command -v python3 >/dev/null 2>&1; then
+    webroot=$(python3 - "${vhost_conf}" "${web_install_dir}/conf" "${fallback_dir}" << 'PYEOF'
+import glob, os, re, sys
+
+vhost_conf, conf_root, fallback_dir = sys.argv[1:4]
+variables = {}
+server_roots = []
+loc_roots = []
+any_roots = []
+has_proxy = False
+
+def strip_quotes(s):
+    s = s.strip()
+    if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "'" and s[-1] == "'")):
+        return s[1:-1]
+    return s
+
+def expand_vars(val):
+    def repl(m):
+        name = m.group(1) or m.group(2)
+        return variables.get(name, m.group(0))
+    return re.sub(r'\$\{([A-Za-z0-9_]+)\}|\$([A-Za-z0-9_]+)', repl, val)
+
+def parse_file(path, depth=0, visited=None):
+    global has_proxy
+    if visited is None:
+        visited = set()
+    real = os.path.realpath(path)
+    if depth > 2 or real in visited or not os.path.isfile(real):
+        return
+    visited.add(real)
+    try:
+        with open(real, 'r', encoding='utf-8', errors='replace') as fp:
+            raw = fp.read()
+    except OSError:
+        return
+
+    brace_depth = 0
+    in_well_known = False
+    well_known_depth = -1
+
+    for raw_line in raw.splitlines():
+        line = re.sub(r'#.*$', '', raw_line.replace('\r', '')).strip()
+        if not line:
+            continue
+
+        # Tokenize statements by ';' while tracking braces
+        stmts = [p.strip() for p in re.split(r'(?<=[;{}])', line) if p.strip()]
+        for st in stmts:
+            if 'location' in st and ('well-known' in st or 'acme-challenge' in st) and '{' in st:
+                in_well_known = True
+                well_known_depth = brace_depth + 1
+
+            opens = st.count('{')
+            closes = st.count('}')
+
+            m_set = re.match(r'^set\s+\$([A-Za-z0-9_]+)\s+([^;{}]+?)\s*;?$', st)
+            if m_set:
+                variables[m_set.group(1)] = strip_quotes(expand_vars(m_set.group(2)))
+
+            if re.match(r'^proxy_pass\s+', st):
+                has_proxy = True
+
+            m_inc = re.match(r'^include\s+([^;{}]+?)\s*;?$', st)
+            if m_inc:
+                inc_pat = strip_quotes(m_inc.group(1))
+                if not inc_pat.startswith('/'):
+                    inc_pat = os.path.join(conf_root, inc_pat)
+                for sub in sorted(glob.glob(inc_pat)):
+                    parse_file(sub, depth + 1, visited)
+
+            m_root = re.match(r'^root\s+([^;{}]+?)\s*;?$', st)
+            if m_root:
+                cand = strip_quotes(expand_vars(m_root.group(1))).rstrip('/') or '/'
+                if '$' not in cand and not in_well_known:
+                    any_roots.append(cand)
+                    eff_depth = brace_depth + (1 if opens > closes and brace_depth == 0 else 0)
+                    if eff_depth <= 1:
+                        server_roots.append(cand)
+                    else:
+                        loc_roots.append(cand)
+
+            brace_depth = max(0, brace_depth + opens - closes)
+            if in_well_known and brace_depth < well_known_depth:
+                in_well_known = False
+                well_known_depth = -1
+
+parse_file(vhost_conf)
+
+for pool in (server_roots, loc_roots, any_roots):
+    for p in pool:
+        if os.path.isdir(p):
+            print(p)
+            sys.exit(0)
+
+if server_roots:
+    print(server_roots[0])
+elif any_roots:
+    print(any_roots[0])
+elif os.path.isdir(fallback_dir):
+    print(fallback_dir)
+elif has_proxy:
+    print('')
+else:
+    print(fallback_dir)
+PYEOF
+    )
+  elif [ -f "${vhost_conf}" ]; then
+    webroot=$(tr -d '\r' < "${vhost_conf}" | awk '
+      {
+        sub(/#.*$/, "")
+        if ($0 ~ /(^|[[:space:];])root[[:space:]]+/) {
+          sub(/^.*root[[:space:]]+/, "")
+          sub(/[;[:space:]].*$/, "")
+          gsub(/^["'\'']|["'\'']$/, "")
+          if ($0 != "" && $0 !~ /\$/) { print $0; exit }
+        }
+      }
+    ')
+    if [ -z "${webroot}" ] || [ ! -d "${webroot}" ]; then
+      if [ -d "${fallback_dir}" ]; then
+        webroot="${fallback_dir}"
+      elif grep -qE '^[[:space:]]*proxy_pass[[:space:]]+' "${vhost_conf}"; then
+        webroot=""
+      else
+        webroot="${fallback_dir}"
+      fi
+    fi
+  else
+    webroot="${fallback_dir}"
   fi
 
-  # 如果配置文件中未解析到，则回退到 QILNMP 默认网站路径
-  if [ -z "${webroot}" ] || [ ! -d "${webroot}" ]; then
-    webroot="${wwwroot_dir}/${domain}"
-  fi
   echo "${webroot}"
 }
 
@@ -80,8 +205,11 @@ QILNMP_tamper_get_core_files() {
   local webroot="$1"
   local file_list=()
 
+  [ -n "${webroot}" ] && [ -d "${webroot}" ] || return 0
+
   # 1. 通用核心文件与入口
   [ -f "${webroot}/index.php" ] && file_list+=("${webroot}/index.php")
+  [ ! -f "${webroot}/index.php" ] && [ -f "${webroot}/index.html" ] && file_list+=("${webroot}/index.html")
   [ -f "${webroot}/.user.ini" ] && file_list+=("${webroot}/.user.ini")
   [ -f "${webroot}/.htaccess" ] && file_list+=("${webroot}/.htaccess")
 
@@ -97,11 +225,175 @@ QILNMP_tamper_get_core_files() {
   # 4. ThinkPHP / Laravel 专有核心文件
   [ -f "${webroot}/.env" ] && file_list+=("${webroot}/.env")
   [ -f "${webroot}/public/index.php" ] && file_list+=("${webroot}/public/index.php")
+  if [ "$(basename "${webroot}")" == "public" ]; then
+    local parent_dir
+    parent_dir=$(dirname "${webroot}")
+    [ -f "${parent_dir}/.env" ] && file_list+=("${parent_dir}/.env")
+  fi
 
   # 5. Discuz 专有核心文件
   [ -f "${webroot}/config/config_global.php" ] && file_list+=("${webroot}/config/config_global.php")
 
   echo "${file_list[@]}"
+}
+
+QILNMP_tamper_any_core_locked() {
+  local webroot="$1"
+  local core_files cfile
+  core_files=$(QILNMP_tamper_get_core_files "${webroot}")
+  for cfile in ${core_files}; do
+    if [ -f "${cfile}" ] && lsattr "${cfile}" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+QILNMP_tamper_default_protect_dirs() {
+  echo "wp-content/uploads,uploads,upload,attachment,attachments,static,data/attachment,runtime"
+}
+
+QILNMP_tamper_validate_protect_dirs() {
+  local raw="$1"
+  local normalized token cleaned
+  local tokens=()
+  local list=()
+
+  normalized=$(printf '%s' "${raw}" | tr ',;\r\n\t' '     ')
+  IFS=' ' read -r -a tokens <<< "${normalized}"
+  for token in "${tokens[@]}"; do
+    [ -z "${token}" ] && continue
+    cleaned="${token#/}"
+    cleaned="${cleaned%/}"
+    [ -z "${cleaned}" ] && continue
+    if [[ "${cleaned}" == *".."* ]] || [[ ! "${cleaned}" =~ ^[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*$ ]]; then
+      echo "${CFAILURE}【错误】非法的防篡改隔离目录: ${token}${CEND}" >&2
+      return 1
+    fi
+    list+=("${cleaned}")
+  done
+
+  if [ ${#list[@]} -eq 0 ]; then
+    echo "${CFAILURE}【错误】至少需要保留一个防篡改隔离目录。${CEND}" >&2
+    return 1
+  fi
+  printf '%s\n' "${list[@]}" | awk '!seen[$0]++' | paste -sd ',' -
+}
+
+QILNMP_tamper_build_dir_pattern() {
+  local raw_dirs="${QILNMP_TAMPER_PROTECT_DIRS:-$(QILNMP_tamper_default_protect_dirs)}"
+  local validated item escaped
+  local parts=()
+
+  validated=$(QILNMP_tamper_validate_protect_dirs "${raw_dirs}" 2>/dev/null || QILNMP_tamper_default_protect_dirs)
+  local old_ifs="${IFS}"
+  IFS=','
+  for item in ${validated}; do
+    [ -z "${item}" ] && continue
+    escaped="${item//./\\.}"
+    parts+=("${escaped}")
+  done
+  IFS="${old_ifs}"
+
+  (IFS='|'; echo "${parts[*]}")
+}
+
+QILNMP_tamper_apply_vhost_rule() {
+  local vhost_conf="$1"
+  local dir_pattern
+  dir_pattern=$(QILNMP_tamper_build_dir_pattern)
+
+  local bak_conf tmp_conf
+  bak_conf=$(mktemp /tmp/qilnmp-vhost-bak.XXXXXX)
+  tmp_conf=$(mktemp /tmp/qilnmp-vhost.XXXXXX)
+  cp -a "${vhost_conf}" "${bak_conf}"
+
+  # 先清理旧块，确保规则可幂等更新
+  sed '/# QILNMP_TAMPER_BEGIN/,/# QILNMP_TAMPER_END/d' "${vhost_conf}" > "${tmp_conf}"
+
+  local out_conf
+  out_conf=$(mktemp /tmp/qilnmp-vhost-out.XXXXXX)
+
+  awk -v pat="${dir_pattern}" '
+    BEGIN { inserted=0 }
+    /^[[:space:]]*root[[:space:]]+.*;/ && inserted==0 {
+      print $0
+      print "  # QILNMP_TAMPER_BEGIN"
+      print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
+      print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
+      print "  location ~* ^/(" pat ")/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
+      print "    deny all;"
+      print "    return 403;"
+      print "  }"
+      print "  # QILNMP_TAMPER_END"
+      inserted=1
+      next
+    }
+    { print }
+  ' "${tmp_conf}" > "${out_conf}"
+
+  if ! grep -q 'QILNMP_TAMPER_BEGIN' "${out_conf}"; then
+    awk -v pat="${dir_pattern}" '
+      BEGIN { inserted=0 }
+      /^[[:space:]]*server[[:space:]]*{/ && inserted==0 {
+        print $0
+        print "  # QILNMP_TAMPER_BEGIN"
+        print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
+        print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
+        print "  location ~* ^/(" pat ")/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
+        print "    deny all;"
+        print "    return 403;"
+        print "  }"
+        print "  # QILNMP_TAMPER_END"
+        inserted=1
+        next
+      }
+      { print }
+    ' "${tmp_conf}" > "${out_conf}"
+  fi
+
+  cat "${out_conf}" > "${vhost_conf}"
+  rm -f "${tmp_conf}" "${out_conf}"
+
+  if "${web_install_dir}/sbin/nginx" -t >/dev/null 2>&1; then
+    rm -f "${bak_conf}"
+    return 0
+  else
+    cp -a "${bak_conf}" "${vhost_conf}"
+    rm -f "${bak_conf}"
+    return 1
+  fi
+}
+
+QILNMP_tamper_set_protect_dirs() {
+  local raw="$1"
+  local validated
+  validated=$(QILNMP_tamper_validate_protect_dirs "${raw}") || return 1
+
+  QILNMP_TAMPER_PROTECT_DIRS="${validated}"
+  if type QILNMP_security_save_settings >/dev/null 2>&1; then
+    QILNMP_security_save_settings
+  fi
+
+  local domains=() d vhost_conf reloaded=0
+  mapfile -t domains < <(QILNMP_tamper_get_domains)
+  for d in "${domains[@]}"; do
+    vhost_conf="${web_install_dir}/conf/vhost/${d}.conf"
+    if [ -f "${vhost_conf}" ] && grep -q 'QILNMP_TAMPER_BEGIN' "${vhost_conf}"; then
+      if QILNMP_tamper_apply_vhost_rule "${vhost_conf}"; then
+        reloaded=1
+      else
+        echo "${CFAILURE}【错误】更新站点 [${d}] 防篡改目录规则失败（Nginx 校验未通过），已自动回滚。${CEND}" >&2
+        return 1
+      fi
+    fi
+  done
+
+  if [ "${reloaded}" -eq 1 ]; then
+    "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1
+  fi
+  QILNMP_security_log_event "更新防篡改隔离目录列表: ${validated}"
+  echo "${CSUCCESS}防篡改隔离目录已更新: ${validated}${CEND}"
 }
 
 # ==============================================================================
@@ -119,10 +411,13 @@ QILNMP_tamper_enable() {
 
   local webroot
   webroot=$(QILNMP_tamper_get_webroot "${domain}")
-  [ ! -d "${webroot}" ] && {
-    echo "${CFAILURE}【错误】网站根目录不存在: ${webroot}${CEND}"
+  local is_proxy=0
+  if [ -z "${webroot}" ] && grep -qE '^[[:space:]]*proxy_pass[[:space:]]+' "${vhost_conf}"; then
+    is_proxy=1
+  elif [ -z "${webroot}" ] || [ ! -d "${webroot}" ]; then
+    echo "${CFAILURE}【错误】网站根目录不存在: ${webroot:-未解析到}${CEND}"
     return 1
-  }
+  fi
 
   echo "${CMSG}>>> 正在为站点 [${domain}] 开启防篡改与安全加固...${CEND}"
 
@@ -130,65 +425,21 @@ QILNMP_tamper_enable() {
   mkdir -p "${QILNMP_TAMPER_BACKUP_DIR}/${domain}"
   cp -a "${vhost_conf}" "${QILNMP_TAMPER_BACKUP_DIR}/${domain}/vhost_$(date +%Y%m%d_%H%M%S).conf"
 
-  # 2. 在 Nginx 配置中注入静态与上传目录脚本执行阻断规则
-  if ! grep -q 'QILNMP_TAMPER_BEGIN' "${vhost_conf}"; then
-    local tmp_conf
-    tmp_conf=$(mktemp /tmp/qilnmp-vhost.XXXXXX)
-
-    awk '
-      BEGIN { inserted=0 }
-      /^[[:space:]]*root[[:space:]]+.*;/ && inserted==0 {
-        print $0
-        print "  # QILNMP_TAMPER_BEGIN"
-        print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
-        print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
-        print "  location ~* ^/(wp-content/uploads|uploads|upload|attachment|attachments|static|data/attachment|runtime)/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
-        print "    deny all;"
-        print "    return 403;"
-        print "  }"
-        print "  # QILNMP_TAMPER_END"
-        inserted=1
-        next
-      }
-      { print }
-    ' "${vhost_conf}" > "${tmp_conf}"
-
-    # 如果没有匹配到 root 行（例如特殊的 proxy 配置），尝试在 server { 后面插入
-    if ! grep -q 'QILNMP_TAMPER_BEGIN' "${tmp_conf}"; then
-      awk '
-        BEGIN { inserted=0 }
-        /^[[:space:]]*server[[:space:]]*{/ && inserted==0 {
-          print $0
-          print "  # QILNMP_TAMPER_BEGIN"
-          print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
-          print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
-          print "  location ~* ^/(wp-content/uploads|uploads|upload|attachment|attachments|static|data/attachment|runtime)/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
-          print "    deny all;"
-          print "    return 403;"
-          print "  }"
-          print "  # QILNMP_TAMPER_END"
-          inserted=1
-          next
-        }
-        { print }
-      ' "${vhost_conf}" > "${tmp_conf}"
-    fi
-
-    cat "${tmp_conf}" > "${vhost_conf}"
-    rm -f "${tmp_conf}"
-
-    # 测试 Nginx 配置语法是否正确
-    if "${web_install_dir}/sbin/nginx" -t >/dev/null 2>&1; then
-      "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1
-      echo "${CSUCCESS}  [✓] Nginx 上传与静态目录木马隔离规则已生效${CEND}"
-    else
-      echo "${CFAILURE}  [✗] Nginx 语法检查失败，正在自动回滚配置...${CEND}"
-      sed -i '/# QILNMP_TAMPER_BEGIN/,/# QILNMP_TAMPER_END/d' "${vhost_conf}"
-      "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1
-      return 1
-    fi
+  # 2. 在 Nginx 配置中注入或更新静态与上传目录脚本执行阻断规则
+  if QILNMP_tamper_apply_vhost_rule "${vhost_conf}"; then
+    "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1
+    echo "${CSUCCESS}  [✓] Nginx 上传与静态目录木马隔离规则已生效${CEND}"
   else
-    echo "${CSUCCESS}  [✓] Nginx 上传与静态目录木马隔离规则此前已生效${CEND}"
+    echo "${CFAILURE}  [✗] Nginx 语法检查失败，已自动回滚配置${CEND}"
+    return 1
+  fi
+
+  if [ "${is_proxy}" -eq 1 ]; then
+    mkdir -p "${QILNMP_SECURITY_ROOT}"
+    echo "ENABLED" > "${QILNMP_SECURITY_ROOT}/tamper_${domain}.state"
+    QILNMP_security_log_event "站点 [${domain}] 开启防篡改 (反向代理站点：已启用 Nginx 上传/静态目录隔离)"
+    echo "${CYELLOW}  • 此站点为反向代理（无本地目录），仅启用 Nginx 路径隔离规则，无需文件加锁。${CEND}"
+    return 0
   fi
 
   # 3. 规范常用可写目录权限（确保用户上传图片/缓存正常写入）
@@ -304,7 +555,7 @@ QILNMP_tamper_unlock() {
 
   local webroot
   webroot=$(QILNMP_tamper_get_webroot "${domain}")
-  [ ! -d "${webroot}" ] && { echo "${CFAILURE}【错误】网站根目录不存在: ${webroot}${CEND}"; return 1; }
+  [ -n "${webroot}" ] && [ -d "${webroot}" ] || { echo "${CFAILURE}【错误】网站根目录不存在或为反代站点: ${webroot:-无本地目录}${CEND}"; return 1; }
 
   echo "${CMSG}>>> 正在为站点 [${domain}] 开启临时维护模式（时效: ${minutes} 分钟）...${CEND}"
 
@@ -400,9 +651,9 @@ QILNMP_tamper_status() {
 
     # 2. 检查核心文件锁定状态
     local lock_status="未锁定"
-    if [ -f "${webroot}/index.php" ] && lsattr "${webroot}/index.php" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
-      lock_status="${CGREEN}已锁定 (+i)${CEND}"
-    elif [ -f "${webroot}/wp-config.php" ] && lsattr "${webroot}/wp-config.php" 2>/dev/null | awk '{print $1}' | grep -q 'i'; then
+    if [ -z "${webroot}" ]; then
+      lock_status="反代无本地目录"
+    elif QILNMP_tamper_any_core_locked "${webroot}"; then
       lock_status="${CGREEN}已锁定 (+i)${CEND}"
     fi
 

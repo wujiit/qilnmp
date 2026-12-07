@@ -1099,6 +1099,7 @@ Add_Vhost() {
           Create_nginx_phpfpm_conf
         fi
     fi
+    echo "${CYELLOW}Tip: If this site uses a CDN, run ./security.sh to configure Real-IP so logs and auto-ban work accurately.${CEND}"
   elif [ ! -e "${web_install_dir}/sbin/nginx" -a -e "${apache_install_dir}/bin/httpd" ]; then
     Choose_ENV
     Input_Add_domain
@@ -1141,6 +1142,7 @@ Del_NGX_Vhost() {
             if [ -e "${web_install_dir}/conf/vhost/${domain}.conf" ]; then
               Directory=$(grep '^  root' ${web_install_dir}/conf/vhost/${domain}.conf | head -1 | awk -F'[ ;]' '{print $(NF-1)}')
               rm -f ${web_install_dir}/conf/vhost/${domain}.conf
+              rm -f ${web_install_dir}/conf/security/realip/${domain}.conf /etc/qilnmp-security/realip_sites/${domain}.conf
               [ -e "${web_install_dir}/conf/ssl/${domain}.crt" ] && rm -f ${web_install_dir}/conf/ssl/${domain}.{crt,key}
               ${web_install_dir}/sbin/nginx -s reload
               while :; do echo

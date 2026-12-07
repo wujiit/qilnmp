@@ -1,0 +1,3 @@
+[Definition]
+failregex = ^(?:\S+\s+\S+\s+)?\[(?:AUTH_FAIL|PROBE_FAIL)\] ip=<HOST>(?:\s|$)
+ignoreregex =

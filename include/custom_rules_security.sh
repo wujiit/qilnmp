@@ -1,0 +1,398 @@
+#!/bin/bash
+# Author:  summer <iticu@qq.com>
+# Notes:   QILNMP 自定义多路径 Fail2ban 监控规则管理模块
+#          支持按不同站点日志、不同 URI 路径、HTTP 方法与状态码创建独立自动封禁规则
+
+QILNMP_SECURITY_ROOT=${QILNMP_SECURITY_ROOT:-/etc/qilnmp-security}
+QILNMP_CUSTOM_RULES_DIR=${QILNMP_CUSTOM_RULES_DIR:-${QILNMP_SECURITY_ROOT}/custom_rules}
+
+QILNMP_custom_rule_conf_file() {
+  local rule_id="$1"
+  echo "${QILNMP_CUSTOM_RULES_DIR}/${rule_id}.conf"
+}
+
+QILNMP_custom_rule_jail_name() {
+  local rule_id="$1"
+  echo "qilnmp-rule-${rule_id}"
+}
+
+QILNMP_custom_rule_filter_file() {
+  local rule_id="$1"
+  echo "/etc/fail2ban/filter.d/$(QILNMP_custom_rule_jail_name "${rule_id}").conf"
+}
+
+QILNMP_custom_rule_jail_file() {
+  local rule_id="$1"
+  echo "/etc/fail2ban/jail.d/$(QILNMP_custom_rule_jail_name "${rule_id}").conf"
+}
+
+QILNMP_custom_rule_is_valid_id() {
+  local rule_id="$1"
+  [[ "${rule_id}" =~ ^[a-z0-9][a-z0-9_-]{1,30}$ ]] || return 1
+  [ "${rule_id}" != "nginx-cc" ] && [ "${rule_id}" != "panel-auth" ]
+}
+
+QILNMP_custom_rule_validate_name() {
+  local raw="$1"
+  local cleaned
+  cleaned=$(printf '%s' "${raw}" | tr -d "\r\n'\"\\\`\$" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  [ -n "${cleaned}" ] && [ ${#cleaned} -le 48 ] || {
+    echo "${CFAILURE}Error: rule name must be 1-48 safe characters.${CEND}" >&2
+    return 1
+  }
+  echo "${cleaned}"
+}
+
+QILNMP_custom_rule_validate_method() {
+  local m="${1^^}"
+  case "${m}" in
+    ALL|GET|POST) echo "${m}" ;;
+    *)
+      echo "${CFAILURE}Error: method must be ALL, GET, or POST.${CEND}" >&2
+      return 1
+      ;;
+  esac
+}
+
+QILNMP_custom_rule_validate_status() {
+  local raw="${1^^}"
+  local normalized token
+  local tokens=()
+  local list=()
+
+  normalized=$(printf '%s' "${raw}" | tr ',;\r\n\t' '     ' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  if [ -z "${normalized}" ] || [ "${normalized}" == "ANY" ]; then
+    echo "ANY"
+    return 0
+  fi
+
+  IFS=' ' read -r -a tokens <<< "${normalized}"
+  for token in "${tokens[@]}"; do
+    [ -z "${token}" ] && continue
+    if [[ ! "${token}" =~ ^[1-5][0-9]{2}$ ]]; then
+      echo "${CFAILURE}Error: invalid HTTP status code: ${token}${CEND}" >&2
+      return 1
+    fi
+    list+=("${token}")
+  done
+
+  if [ ${#list[@]} -eq 0 ]; then
+    echo "ANY"
+    return 0
+  fi
+  printf '%s\n' "${list[@]}" | awk '!seen[$0]++' | paste -sd ',' -
+}
+
+QILNMP_custom_rule_validate_paths() {
+  local raw="$1"
+  local trimmed
+  trimmed=$(printf '%s' "${raw}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  case "${trimmed^^}" in
+    ""|"*"|"ALL"|"ANY")
+      echo "*"
+      return 0
+      ;;
+  esac
+  local validated
+  validated=$(QILNMP_security_validate_sensitive_paths "${trimmed}") || return 1
+  if [ -z "${validated}" ]; then
+    echo "*"
+    return 0
+  fi
+  echo "${validated}"
+}
+
+QILNMP_custom_rule_render_fail2ban() {
+  local rule_id="$1"
+  local rule_conf
+  rule_conf=$(QILNMP_custom_rule_conf_file "${rule_id}")
+  [ -f "${rule_conf}" ] || return 1
+
+  local RULE_ID="" RULE_NAME="" RULE_ENABLED="1" RULE_LOGPATH="" RULE_PATHS=""
+  local RULE_METHOD="ALL" RULE_STATUS="ANY" RULE_FINDTIME="60" RULE_MAXRETRY="5"
+  local RULE_BANTIME="3600" RULE_IGNORE_BOTS="1" RULE_BAN_MODE="auto"
+  . "${rule_conf}"
+
+  local filter_file jail_file jail_name
+  jail_name=$(QILNMP_custom_rule_jail_name "${rule_id}")
+  filter_file=$(QILNMP_custom_rule_filter_file "${rule_id}")
+  jail_file=$(QILNMP_custom_rule_jail_file "${rule_id}")
+
+  local method_rx="(?:GET|POST|HEAD|PUT|DELETE|OPTIONS|PATCH)"
+  [ "${RULE_METHOD}" == "GET" ] && method_rx="GET"
+  [ "${RULE_METHOD}" == "POST" ] && method_rx="POST"
+
+  local status_rx="[0-9]{3}"
+  if [ -n "${RULE_STATUS}" ] && [ "${RULE_STATUS}" != "ANY" ]; then
+    status_rx="(?:${RULE_STATUS//,/|})"
+  fi
+
+  local failregex_line=""
+  if [ -z "${RULE_PATHS}" ] || [ "${RULE_PATHS}" == "*" ]; then
+    failregex_line="^<HOST> - .*\"${method_rx} [^\"]*\" ${status_rx} (?:[0-9]+|-)"
+  else
+    local path_parts=()
+    local item escaped
+    local old_ifs="${IFS}"
+    IFS=','
+    for item in ${RULE_PATHS}; do
+      [ -z "${item}" ] && continue
+      escaped="${item//./\\.}"
+      if [[ "${item}" == */ ]]; then
+        path_parts+=("${escaped}")
+      else
+        path_parts+=("${escaped}(?=[/? \"])")
+      fi
+    done
+    IFS="${old_ifs}"
+    local path_rx
+    path_rx=$(IFS='|'; echo "${path_parts[*]}")
+    failregex_line="^<HOST> - .*\"${method_rx} (?:${path_rx})[^\"]*\" ${status_rx} (?:[0-9]+|-)"
+  fi
+
+  local ignore_rx=""
+  if [ "${RULE_IGNORE_BOTS}" == "1" ]; then
+    local cc_filter_tpl="${oneinstack_dir}/config/security/fail2ban-qilnmp-nginx-cc.filter"
+    if [ -f "${cc_filter_tpl}" ]; then
+      ignore_rx=$(grep '^ignoreregex' "${cc_filter_tpl}" | head -n 1)
+    fi
+  fi
+  [ -z "${ignore_rx}" ] && ignore_rx="ignoreregex ="
+
+  local mode="disabled"
+  local enabled_flag="false"
+  if [ "${RULE_ENABLED}" == "1" ]; then
+    mode="enabled"
+    enabled_flag="true"
+    Ensure_fail2ban_installed || {
+      echo "${CFAILURE}Error: fail2ban is not available on this server.${CEND}" >&2
+      return 1
+    }
+  else
+    Fail2ban_server_installed || return 0
+  fi
+
+  local resolved_ban_mode banaction action_val
+  local saved_ban_mode="${QILNMP_SECURITY_BAN_MODE}"
+  QILNMP_SECURITY_BAN_MODE="${RULE_BAN_MODE:-auto}"
+  resolved_ban_mode=$(QILNMP_security_resolve_ban_mode)
+  banaction=$(QILNMP_security_resolve_banaction "${mode}" "${resolved_ban_mode}")
+  local rc=$?
+  QILNMP_SECURITY_BAN_MODE="${saved_ban_mode}"
+  [ "${rc}" -eq 0 ] || return 1
+
+  case "${resolved_ban_mode}" in
+    nginx)
+      QILNMP_security_render_fail2ban_action || return 1
+      action_val="qilnmp-nginx-ban"
+      ;;
+    both)
+      QILNMP_security_render_fail2ban_action || return 1
+      action_val="%(action_)s\n         qilnmp-nginx-ban"
+      ;;
+    firewall|*)
+      action_val="%(action_)s"
+      ;;
+  esac
+
+  local bak_filter bak_jail
+  bak_filter=$(mktemp /tmp/qilnmp-crule-f.XXXXXX)
+  bak_jail=$(mktemp /tmp/qilnmp-crule-j.XXXXXX)
+  [ -f "${filter_file}" ] && cp -a "${filter_file}" "${bak_filter}"
+  [ -f "${jail_file}" ] && cp -a "${jail_file}" "${bak_jail}"
+
+  mkdir -p "$(dirname "${filter_file}")" "$(dirname "${jail_file}")"
+
+  cat > "${filter_file}" << EOF
+# Managed by QILNMP custom_rules_security.sh (${RULE_ID})
+[Definition]
+failregex = ${failregex_line}
+${ignore_rx}
+EOF
+
+  local action_line="${action_val//\\n/$'\n'}"
+  cat > "${jail_file}" << EOF
+# Managed by QILNMP custom_rules_security.sh (${RULE_ID})
+[${jail_name}]
+enabled = ${enabled_flag}
+filter = ${jail_name}
+port = http,https
+logpath = ${RULE_LOGPATH}
+backend = auto
+findtime = ${RULE_FINDTIME}
+maxretry = ${RULE_MAXRETRY}
+bantime = ${RULE_BANTIME}
+ignoreip = ${QILNMP_SECURITY_IGNOREIP:-127.0.0.1/8}
+banaction = ${banaction}
+action = ${action_line}
+EOF
+
+  if Test_fail2ban_config; then
+    Restart_fail2ban_service >/dev/null 2>&1 || {
+      echo "${CFAILURE}Error: failed to reload fail2ban for rule ${rule_id}.${CEND}" >&2
+      [ -s "${bak_filter}" ] && cp -a "${bak_filter}" "${filter_file}" || rm -f "${filter_file}"
+      [ -s "${bak_jail}" ] && cp -a "${bak_jail}" "${jail_file}" || rm -f "${jail_file}"
+      Restart_fail2ban_service >/dev/null 2>&1 || true
+      rm -f "${bak_filter}" "${bak_jail}"
+      return 1
+    }
+    rm -f "${bak_filter}" "${bak_jail}"
+    return 0
+  else
+    echo "${CFAILURE}Error: fail2ban config test failed for rule ${rule_id}, rolled back.${CEND}" >&2
+    [ -s "${bak_filter}" ] && cp -a "${bak_filter}" "${filter_file}" || rm -f "${filter_file}"
+    [ -s "${bak_jail}" ] && cp -a "${bak_jail}" "${jail_file}" || rm -f "${jail_file}"
+    rm -f "${bak_filter}" "${bak_jail}"
+    return 1
+  fi
+}
+
+QILNMP_custom_rule_save() {
+  local rule_id="$1"
+  local rule_name="$2"
+  local enabled="$3"
+  local logpath="$4"
+  local paths="$5"
+  local method="${6:-ALL}"
+  local status_codes="${7:-ANY}"
+  local findtime="${8:-60}"
+  local maxretry="${9:-5}"
+  local bantime="${10:-3600}"
+  local ignore_bots="${11:-1}"
+  local ban_mode="${12:-auto}"
+
+  QILNMP_custom_rule_is_valid_id "${rule_id}" || {
+    echo "${CFAILURE}Error: invalid rule ID '${rule_id}' (2-31 lowercase letters/digits/-/_).${CEND}" >&2
+    return 1
+  }
+  rule_name=$(QILNMP_custom_rule_validate_name "${rule_name}") || return 1
+  [ "${enabled}" == "0" ] || enabled="1"
+  logpath=$(QILNMP_security_validate_logpath "${logpath}") || return 1
+  paths=$(QILNMP_custom_rule_validate_paths "${paths}") || return 1
+  method=$(QILNMP_custom_rule_validate_method "${method}") || return 1
+  status_codes=$(QILNMP_custom_rule_validate_status "${status_codes}") || return 1
+  QILNMP_security_is_valid_int_range "${findtime}" 5 86400 || { echo "${CFAILURE}Error: invalid findtime.${CEND}" >&2; return 1; }
+  QILNMP_security_is_valid_int_range "${maxretry}" 1 10000 || { echo "${CFAILURE}Error: invalid maxretry.${CEND}" >&2; return 1; }
+  QILNMP_security_is_valid_bantime "${bantime}" || { echo "${CFAILURE}Error: invalid bantime.${CEND}" >&2; return 1; }
+  [ "${ignore_bots}" == "0" ] || ignore_bots="1"
+  case "${ban_mode}" in
+    auto|firewall|nginx|both) ;;
+    *) ban_mode="auto" ;;
+  esac
+
+  mkdir -p "${QILNMP_CUSTOM_RULES_DIR}"
+  local rule_conf bak_conf
+  rule_conf=$(QILNMP_custom_rule_conf_file "${rule_id}")
+  bak_conf=$(mktemp /tmp/qilnmp-crule-conf.XXXXXX)
+  [ -f "${rule_conf}" ] && cp -a "${rule_conf}" "${bak_conf}"
+
+  cat > "${rule_conf}" << EOF
+RULE_ID='${rule_id}'
+RULE_NAME='${rule_name}'
+RULE_ENABLED='${enabled}'
+RULE_LOGPATH='${logpath}'
+RULE_PATHS='${paths}'
+RULE_METHOD='${method}'
+RULE_STATUS='${status_codes}'
+RULE_FINDTIME='${findtime}'
+RULE_MAXRETRY='${maxretry}'
+RULE_BANTIME='${bantime}'
+RULE_IGNORE_BOTS='${ignore_bots}'
+RULE_BAN_MODE='${ban_mode}'
+EOF
+  chmod 600 "${rule_conf}" 2>/dev/null || true
+
+  if QILNMP_custom_rule_render_fail2ban "${rule_id}"; then
+    rm -f "${bak_conf}"
+    QILNMP_security_audit "保存自定义监控规则 [${rule_id}] (${rule_name}: paths=${paths}, method=${method}, status=${status_codes}, ${findtime}s/${maxretry}次)"
+    echo "${CSUCCESS}Custom rule '${rule_id}' saved successfully.${CEND}"
+  else
+    [ -s "${bak_conf}" ] && cp -a "${bak_conf}" "${rule_conf}" || rm -f "${rule_conf}"
+    rm -f "${bak_conf}"
+    return 1
+  fi
+}
+
+QILNMP_custom_rule_toggle() {
+  local rule_id="$1"
+  local target_enabled="$2"
+  QILNMP_custom_rule_is_valid_id "${rule_id}" || { echo "${CFAILURE}Error: invalid rule ID.${CEND}" >&2; return 1; }
+
+  local rule_conf
+  rule_conf=$(QILNMP_custom_rule_conf_file "${rule_id}")
+  [ -f "${rule_conf}" ] || { echo "${CFAILURE}Error: rule '${rule_id}' not found.${CEND}" >&2; return 1; }
+
+  [ "${target_enabled}" == "1" ] && target_enabled="1" || target_enabled="0"
+  sed -i "s/^RULE_ENABLED=.*/RULE_ENABLED='${target_enabled}'/" "${rule_conf}"
+  QILNMP_custom_rule_render_fail2ban "${rule_id}" || return 1
+
+  local action_word="启用"
+  [ "${target_enabled}" == "0" ] && action_word="暂停"
+  QILNMP_security_audit "${action_word}自定义监控规则 [${rule_id}]"
+  echo "${CSUCCESS}Custom rule '${rule_id}' ${action_word}成功。${CEND}"
+}
+
+QILNMP_custom_rule_delete() {
+  local rule_id="$1"
+  QILNMP_custom_rule_is_valid_id "${rule_id}" || { echo "${CFAILURE}Error: invalid rule ID.${CEND}" >&2; return 1; }
+
+  local rule_conf filter_file jail_file
+  rule_conf=$(QILNMP_custom_rule_conf_file "${rule_id}")
+  filter_file=$(QILNMP_custom_rule_filter_file "${rule_id}")
+  jail_file=$(QILNMP_custom_rule_jail_file "${rule_id}")
+
+  rm -f "${rule_conf}" "${filter_file}" "${jail_file}"
+  if Fail2ban_server_installed && Test_fail2ban_config; then
+    Restart_fail2ban_service >/dev/null 2>&1 || true
+  fi
+  QILNMP_security_audit "删除自定义监控规则 [${rule_id}]"
+  echo "${CSUCCESS}Custom rule '${rule_id}' deleted successfully.${CEND}"
+}
+
+QILNMP_custom_rules_refresh_all() {
+  [ -d "${QILNMP_CUSTOM_RULES_DIR}" ] || return 0
+  local rf rid
+  for rf in "${QILNMP_CUSTOM_RULES_DIR}"/*.conf; do
+    [ -f "${rf}" ] || continue
+    rid=$(basename "${rf}" .conf)
+    QILNMP_custom_rule_is_valid_id "${rid}" && QILNMP_custom_rule_render_fail2ban "${rid}" >/dev/null 2>&1 || true
+  done
+}
+
+QILNMP_custom_rules_list_lines() {
+  [ -d "${QILNMP_CUSTOM_RULES_DIR}" ] || return 0
+  local rf
+  for rf in "${QILNMP_CUSTOM_RULES_DIR}"/*.conf; do
+    [ -f "${rf}" ] || continue
+    local RULE_ID="" RULE_NAME="" RULE_ENABLED="1" RULE_LOGPATH="" RULE_PATHS=""
+    local RULE_METHOD="ALL" RULE_STATUS="ANY" RULE_FINDTIME="60" RULE_MAXRETRY="5"
+    local RULE_BANTIME="3600" RULE_IGNORE_BOTS="1" RULE_BAN_MODE="auto"
+    . "${rf}"
+    [ -n "${RULE_ID}" ] || continue
+    local jail_name ban_cnt=0
+    jail_name=$(QILNMP_custom_rule_jail_name "${RULE_ID}")
+    if [ "${RULE_ENABLED}" == "1" ]; then
+      ban_cnt=$(QILNMP_security_fail2ban_banned_ips "${jail_name}" | wc -l | tr -d ' ')
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+      "${RULE_ID}" "${RULE_NAME}" "${RULE_ENABLED}" "${RULE_LOGPATH}" "${RULE_PATHS}" \
+      "${RULE_METHOD}" "${RULE_STATUS}" "${RULE_FINDTIME}" "${RULE_MAXRETRY}" "${RULE_BANTIME}" \
+      "${RULE_IGNORE_BOTS}" "${RULE_BAN_MODE}" "${ban_cnt}"
+  done
+}
+
+QILNMP_custom_rules_list_text() {
+  local lines
+  lines=$(QILNMP_custom_rules_list_lines)
+  if [ -z "${lines}" ]; then
+    echo "暂无自定义路径监控规则。"
+    return 0
+  fi
+  printf "%-18s %-8s %-8s %-14s %-28s %s\n" "规则ID" "状态" "方法" "状态码" "监控路径" "封禁IP数"
+  echo "--------------------------------------------------------------------------------"
+  while IFS=$'\t' read -r rid rname ren rlog rpaths rmethod rstatus rfind rmax rban ribots rbmode bcnt; do
+    local st_txt="已暂停"
+    [ "${ren}" == "1" ] && st_txt="运行中"
+    printf "%-18s %-8s %-8s %-14s %-28s %s\n" "${rid}" "${st_txt}" "${rmethod}" "${rstatus}" "${rpaths}" "${bcnt}"
+  done <<< "${lines}"
+}

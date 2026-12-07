@@ -1,3 +1,4 @@
 [Definition]
 failregex = ^<HOST> - .*"[^"]*" 429 (?:[0-9]+|-)
-ignoreregex =
+# 忽略主流搜索引擎与正规 AI 爬虫 UA（仅限速 429，不进 Fail2ban 拉黑；锚定行尾 UA 字段防 URL/Referer 绕过）
+ignoreregex = "[^"]*(?:Googlebot|Google-InspectionTool|Google-Extended|GoogleOther|bingbot|Bingbot|BingPreview|msnbot|Baiduspider|360Spider|HaosouSpider|Sogou [A-Za-z]+ [Ss]pider|YisouSpider|Bytespider|Doubaobot|GPTBot|OAI-SearchBot|ChatGPT-User|ClaudeBot|Claude-SearchBot|Claude-User|anthropic-ai|QwenBot|TongyiBot|AliyunBot|DeepSeekBot)[^"]*"\s*$

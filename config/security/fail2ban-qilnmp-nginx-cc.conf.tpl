@@ -9,4 +9,4 @@ maxretry = @MAXRETRY@
 bantime = @BANTIME@
 ignoreip = @IGNOREIP@
 banaction = @BANACTION@
-action = %(action_)s
+action = @ACTION@
