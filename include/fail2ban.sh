@@ -86,8 +86,13 @@ Install_fail2ban_core() {
   [ -z "${fail2ban_client}" ] && fail2ban_client=/usr/local/bin/fail2ban-client
   cat > /etc/logrotate.d/fail2ban << EOF
 /var/log/fail2ban.log {
+    daily
+    maxsize 30M
+    rotate 7
     missingok
     notifempty
+    compress
+    delaycompress
     postrotate
       ${fail2ban_client} flushlogs >/dev/null || true
     endscript

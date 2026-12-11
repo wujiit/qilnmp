@@ -30,7 +30,9 @@ pushd ${oneinstack_dir} > /dev/null
 . ./versions.txt
 . ./options.conf
 . ./include/color.sh
+QILNMP_SKIP_GCC_BOOTSTRAP=1
 . ./include/check_os.sh
+unset QILNMP_SKIP_GCC_BOOTSTRAP
 . ./include/check_dir.sh
 . ./include/download.sh
 . ./include/version_sync.sh
@@ -662,12 +664,23 @@ if [[ ${nginx_option} =~ ^[1-4]$ ]] || [ "${caddy_flag}" == 'y' ] || \
 fi
 [ -d /data ] && chmod 755 /data
 
-# install wget gcc curl
+# install wget gcc curl xz bzip2
 if [ ! -e ~/.oneinstack ]; then
   downloadDepsSrc=1
-  [ "${PM}" == 'apt-get' ] && apt-get -y update > /dev/null
-  [ "${PM}" == 'yum' ] && yum clean all > /dev/null
-  ${PM} -y install wget gcc curl > /dev/null
+  if [ "${PM}" == 'apt-get' ]; then
+    apt-get -y update > /dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -y install wget gcc curl xz-utils bzip2 > /dev/null
+  else
+    [ "${PM}" == 'yum' ] && yum clean all > /dev/null
+    ${PM} -y install wget gcc curl xz bzip2 > /dev/null
+  fi
+elif ! command -v gcc > /dev/null 2>&1 || ! command -v xz > /dev/null 2>&1 || ! command -v bzip2 > /dev/null 2>&1; then
+  if [ "${PM}" == 'apt-get' ]; then
+    apt-get -y update > /dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -y install gcc xz-utils bzip2 > /dev/null
+  else
+    ${PM} -y install gcc xz bzip2 > /dev/null
+  fi
 fi
 
 # get the IP information

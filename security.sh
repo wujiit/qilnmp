@@ -24,8 +24,10 @@ unset QILNMP_SKIP_GCC_BOOTSTRAP
 . ./include/realip_security.sh
 . ./include/custom_rules_security.sh
 . ./include/waf_security.sh
-. ./include/audit_security.sh
-. ./include/webshell_scan.sh
+[ -f ./include/audit_security.sh ] && . ./include/audit_security.sh
+[ -f ./include/webshell_scan.sh ] && . ./include/webshell_scan.sh
+[ -f ./include/cidr_ban_security.sh ] && . ./include/cidr_ban_security.sh
+[ -f ./include/hardening_security.sh ] && . ./include/hardening_security.sh
 . ./include/panel_security.sh
 
 # ==============================================================================
@@ -55,6 +57,9 @@ Show_Help() {
   【系统与网站安全基线体检】
   --audit                     执行只读安全基线体检 (PHP/Nginx/站点防线)
   --audit-json                以 JSON 格式输出安全基线体检报告
+  --stealth <on|off>          开启/关闭 Nginx 防 IP 直连及未知域名 444 静默拒接
+  --sshd-f2b <on|off>         开启/关闭 SSH 登录 Fail2ban 防爆破保护
+  --export-config [file.tar.gz] 导出安全规则打包备份 (自动剔除面板密码/密钥)
   --scan-webshell [domain|all] [--scan-days N] 按需只读快扫上传目录 PHP 与近期可疑后门 (默认近7天)
   --scan-webshell-json [domain|all] [--scan-days N] 以 JSON 输出 Webshell 快扫结果
 
@@ -73,6 +78,10 @@ Show_Help() {
   --unban-ip <ip>             手动解封指定 IP
   --whitelist-add <ip/cidr>   将 IP 或网段加入白名单 (自动解封并跳过拉黑)
   --whitelist-del <ip/cidr>   从白名单移除 IP 或网段
+  --cidr-list                 查看永久封禁的 IP 网段黑名单与系统防火墙后端
+  --cidr-ban <cidr> [备注]    永久拉黑整段 IP (如 185.220.101.0/24 或 185.220.101.x，防火墙+Nginx双层)
+  --cidr-unban <cidr>         解除封禁指定 IP 网段
+  --cidr-sync                 将已保存的永久 IP 网段重新同步至 Nginx 与系统防火墙
   --cc-set [参数...]          持久化修改防 CC 与日志监控参数并热生效：
     --cc-rate <rate>            全局限流速率 (如 15r/s)
     --cc-burst <n>              全局突发请求缓冲 (1-10000)
@@ -487,6 +496,10 @@ rule_maxretry_arg="5"
 rule_bantime_arg="3600"
 rule_ignore_bots_arg="1"
 rule_ban_mode_arg="auto"
+rule_referer_mode_arg="any"
+rule_referer_arg=""
+rule_ua_arg=""
+rule_exclude_paths_arg=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -888,6 +901,26 @@ while [ $# -gt 0 ]; do
       rule_ban_mode_arg="$2"
       shift 2
       ;;
+    --rule-referer-mode)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--rule-referer-mode 缺少参数${CEND}"; popd > /dev/null; exit 1; }
+      rule_referer_mode_arg="$2"
+      shift 2
+      ;;
+    --rule-referer)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--rule-referer 缺少参数${CEND}"; popd > /dev/null; exit 1; }
+      rule_referer_arg="$2"
+      shift 2
+      ;;
+    --rule-ua)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--rule-ua 缺少参数${CEND}"; popd > /dev/null; exit 1; }
+      rule_ua_arg="$2"
+      shift 2
+      ;;
+    --rule-exclude-paths)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--rule-exclude-paths 缺少参数${CEND}"; popd > /dev/null; exit 1; }
+      rule_exclude_paths_arg="$2"
+      shift 2
+      ;;
     --waf-enable)
       security_action="waf_enable"
       shift 1
@@ -1043,6 +1076,58 @@ while [ $# -gt 0 ]; do
       scan_days_arg="$2"
       shift 2
       ;;
+    --cidr-list)
+      security_action="cidr_list"
+      shift 1
+      ;;
+    --cidr-sync)
+      security_action="cidr_sync"
+      shift 1
+      ;;
+    --cidr-ban)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--cidr-ban 缺少网段参数${CEND}"; popd > /dev/null; exit 1; }
+      security_action="cidr_ban"
+      cidr_target_arg="$2"
+      if [ $# -ge 3 ] && [[ ! "$3" =~ ^- ]]; then
+        cidr_note_arg="$3"
+        shift 3
+      else
+        shift 2
+      fi
+      ;;
+    --cidr-note)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--cidr-note 缺少备注参数${CEND}"; popd > /dev/null; exit 1; }
+      cidr_note_arg="$2"
+      shift 2
+      ;;
+    --cidr-unban)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--cidr-unban 缺少网段参数${CEND}"; popd > /dev/null; exit 1; }
+      security_action="cidr_unban"
+      cidr_target_arg="$2"
+      shift 2
+      ;;
+    --stealth)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--stealth 必须指定 on 或 off${CEND}"; popd > /dev/null; exit 1; }
+      security_action="stealth_set"
+      stealth_arg="$2"
+      shift 2
+      ;;
+    --sshd-f2b)
+      [ $# -lt 2 ] || [[ "$2" =~ ^-- ]] && { echo "${CFAILURE}【错误】--sshd-f2b 必须指定 on 或 off${CEND}"; popd > /dev/null; exit 1; }
+      security_action="sshd_f2b_set"
+      sshd_f2b_arg="$2"
+      shift 2
+      ;;
+    --export-config)
+      security_action="export_config"
+      if [ $# -ge 2 ] && [[ ! "$2" =~ ^- ]]; then
+        export_file_arg="$2"
+        shift 2
+      else
+        export_file_arg=""
+        shift 1
+      fi
+      ;;
     --cdn-only)
       if [ $# -lt 3 ] || [[ "$2" =~ ^- ]] || [[ "$3" =~ ^- ]]; then
         echo "${CFAILURE}【错误】--cdn-only 必须指定 <域名> <on|off>，例如: ./security.sh --cdn-only www.example.com on${CEND}"
@@ -1163,7 +1248,8 @@ case "${security_action}" in
     QILNMP_custom_rule_save \
       "${rule_id_arg}" "${rule_name_arg}" "${rule_enabled_arg}" "${rule_logpath_arg}" \
       "${rule_paths_arg}" "${rule_method_arg}" "${rule_status_arg}" "${rule_findtime_arg}" \
-      "${rule_maxretry_arg}" "${rule_bantime_arg}" "${rule_ignore_bots_arg}" "${rule_ban_mode_arg}"
+      "${rule_maxretry_arg}" "${rule_bantime_arg}" "${rule_ignore_bots_arg}" "${rule_ban_mode_arg}" \
+      "${rule_referer_mode_arg}" "${rule_referer_arg}" "${rule_ua_arg}" "${rule_exclude_paths_arg}"
     ;;
   rule_enable)
     QILNMP_custom_rule_toggle "${rule_id_arg}" "1"
@@ -1200,6 +1286,27 @@ case "${security_action}" in
     ;;
   webshell_json)
     QILNMP_webshell_scan_json "${scan_scope_arg:-all}" "${scan_days_arg:-7}"
+    ;;
+  cidr_list)
+    QILNMP_cidr_list
+    ;;
+  cidr_ban)
+    QILNMP_cidr_ban "${cidr_target_arg}" "${cidr_note_arg:-}"
+    ;;
+  cidr_unban)
+    QILNMP_cidr_unban "${cidr_target_arg}"
+    ;;
+  cidr_sync)
+    QILNMP_cidr_sync
+    ;;
+  stealth_set)
+    QILNMP_hardening_set_stealth "${stealth_arg}"
+    ;;
+  sshd_f2b_set)
+    QILNMP_hardening_set_sshd_f2b "${sshd_f2b_arg}"
+    ;;
+  export_config)
+    QILNMP_hardening_export_config "${export_file_arg}"
     ;;
   cdn_only)
     QILNMP_realip_cdn_only_set "${target_domain}" "${cdn_only_arg}"

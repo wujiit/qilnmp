@@ -406,6 +406,95 @@ body {
   color: var(--text-muted);
 }
 
+/* KPI Icon Cards & 24h SVG Trend Chart */
+.stat-card-kpi {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.stat-kpi-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.stat-kpi-icon {
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.stat-kpi-icon.green {
+  background: var(--success-bg);
+  color: var(--success);
+}
+
+.stat-kpi-icon.blue {
+  background: #eff6ff;
+  color: #2563eb;
+}
+
+.stat-kpi-icon.teal {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.stat-kpi-icon.slate {
+  background: var(--surface-subtle);
+  color: var(--text-muted);
+  border: 1px solid var(--border);
+}
+
+.trend-legend {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 12.5px;
+  color: var(--text-muted);
+}
+
+.trend-dot {
+  display: inline-block;
+  width: 9px;
+  height: 9px;
+  border-radius: 999px;
+  margin-right: 5px;
+  vertical-align: middle;
+}
+
+.trend-chart-wrap {
+  position: relative;
+  width: 100%;
+  min-height: 210px;
+}
+
+.trend-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.trend-tooltip {
+  position: absolute;
+  pointer-events: none;
+  background: var(--text);
+  color: #ffffff;
+  font-size: 12px;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  box-shadow: 0 4px 12px rgba(15, 23, 42, 0.22);
+  white-space: nowrap;
+  z-index: 5;
+  transform: translate(-50%, -110%);
+}
+
 /* Forms */
 .form-grid {
   display: grid;

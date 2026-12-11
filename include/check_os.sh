@@ -119,9 +119,13 @@ if [ "${SUPPORTED_OS}" == 'false' ]; then
   kill -9 $$; exit 1;
 fi
 
-[ "${QILNMP_SKIP_GCC_BOOTSTRAP}" != '1' ] && command -v gcc > /dev/null 2>&1 || true
 if [ "${QILNMP_SKIP_GCC_BOOTSTRAP}" != '1' ] && ! command -v gcc > /dev/null 2>&1; then
-  $PM -y install gcc
+  if [ "${PM}" == 'apt-get' ]; then
+    apt-get -y update > /dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -y install gcc
+  else
+    $PM -y install gcc
+  fi
 fi
 if command -v gcc > /dev/null 2>&1; then
   gcc_ver=$(gcc -dumpversion | awk -F. '{print $1}')

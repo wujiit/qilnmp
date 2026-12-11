@@ -62,6 +62,14 @@ QILNMP_security_is_valid_int_range() {
   [ "${val}" -ge "${min_v}" ] && [ "${val}" -le "${max_v}" ]
 }
 
+QILNMP_security_is_positive_int() {
+  local val="$1" min_v="${2:-1}" max_v="${3:-2147483647}" label="${4:-value}"
+  if ! QILNMP_security_is_valid_int_range "${val}" "${min_v}" "${max_v}"; then
+    echo "${CFAILURE}Error: ${label} must be an integer between ${min_v} and ${max_v}: ${val}${CEND}" >&2
+    return 1
+  fi
+}
+
 QILNMP_security_is_valid_bantime() {
   local val="$1"
   [ "${val}" == "-1" ] && return 0
@@ -511,7 +519,9 @@ EOF
   for item in ${QILNMP_SECURITY_SENSITIVE_PATHS}; do
     [ -z "${item}" ] && continue
     escaped="${item//./\\.}"
-    if [[ "${item}" == */ ]]; then
+    if [ "${item}" == "/" ]; then
+      regex_parts+=("/\$")
+    elif [[ "${item}" == */ ]]; then
       regex_parts+=("${escaped}")
     else
       regex_parts+=("${escaped}(\$|/)")
@@ -558,7 +568,6 @@ QILNMP_security_render_nginx_conf() {
       -e "s|@CONN@|${QILNMP_SECURITY_CONN}|g" \
       "${QILNMP_SECURITY_TEMPLATE_DIR}/nginx-qilnmp-cc.conf.tpl" > "${security_conf}"
   else
-    : > "${ban_ips_file}"
     cat > "${security_conf}" << EOF
 # QILNMP security module is disabled.
 # The include remains in place so it can be re-enabled safely.
@@ -581,18 +590,25 @@ QILNMP_security_render_fail2ban_action() {
   local nginx_test_cmd
   local nginx_reload_cmd
 
+  local nginx_test_esc
+  local nginx_reload_esc
+
+  QILNMP_security_ensure_ban_ips_include || return 1
+
   action_file=$(QILNMP_security_ban_action_file)
   ban_ips_file=$(QILNMP_security_ban_ips_file)
   ban_dir=$(dirname "${ban_ips_file}")
   nginx_test_cmd="${web_install_dir}/sbin/nginx -t >/dev/null 2>&1"
   nginx_reload_cmd="${web_install_dir}/sbin/nginx -s reload >/dev/null 2>&1"
+  nginx_test_esc="${nginx_test_cmd//&/\\&}"
+  nginx_reload_esc="${nginx_reload_cmd//&/\\&}"
 
   mkdir -p "$(dirname "${action_file}")"
   sed \
     -e "s|@BAN_DIR@|${ban_dir}|g" \
     -e "s|@BAN_FILE@|${ban_ips_file}|g" \
-    -e "s|@NGINX_TEST@|${nginx_test_cmd}|g" \
-    -e "s|@NGINX_RELOAD@|${nginx_reload_cmd}|g" \
+    -e "s|@NGINX_TEST@|${nginx_test_esc}|g" \
+    -e "s|@NGINX_RELOAD@|${nginx_reload_esc}|g" \
     "${QILNMP_SECURITY_TEMPLATE_DIR}/fail2ban-qilnmp-nginx-ban.conf.tpl" > "${action_file}"
 }
 
@@ -642,6 +658,76 @@ QILNMP_security_render_fail2ban_jail() {
       gsub("@ACTION@", action);
       print;
     }' "${QILNMP_SECURITY_TEMPLATE_DIR}/fail2ban-qilnmp-nginx-cc.conf.tpl" > "${jail_file}"
+}
+
+QILNMP_security_ensure_ban_ips_include() {
+  local main_conf ban_ips_file tmp_conf
+
+  main_conf=$(QILNMP_security_main_conf)
+  ban_ips_file=$(QILNMP_security_ban_ips_file)
+  [ -f "${main_conf}" ] || return 1
+
+  mkdir -p "$(dirname "${ban_ips_file}")"
+  touch "${ban_ips_file}"
+
+  grep -q 'QILNMP_BAN_IPS_BEGIN' "${main_conf}" && return 0
+  grep -q 'include[[:space:]]\+security/qilnmp-ban-ips\.conf;' "${main_conf}" && return 0
+
+  tmp_conf=$(mktemp /tmp/qilnmp-banips-conf.XXXXXX)
+  awk '
+    BEGIN { inserted=0 }
+    /^[[:space:]]*include[[:space:]]+([^[:space:]]*\/)?vhost\/\*\.conf;[[:space:]]*(#.*)?$/ && inserted==0 {
+      print "  # QILNMP_BAN_IPS_BEGIN"
+      print "  include security/qilnmp-ban-ips.conf;"
+      print "  # QILNMP_BAN_IPS_END"
+      inserted=1
+    }
+    { print }
+    END {
+      if (inserted==0) {
+        exit 1
+      }
+    }
+  ' "${main_conf}" > "${tmp_conf}" || {
+    awk '
+      BEGIN { inserted=0 }
+      /^[[:space:]]*http[[:space:]]*\{/ && inserted==0 {
+        print $0
+        print "  # QILNMP_BAN_IPS_BEGIN"
+        print "  include security/qilnmp-ban-ips.conf;"
+        print "  # QILNMP_BAN_IPS_END"
+        inserted=1
+        next
+      }
+      { print }
+      END {
+        if (inserted==0) {
+          exit 1
+        }
+      }
+    ' "${main_conf}" > "${tmp_conf}" || {
+      rm -f "${tmp_conf}"
+      echo "${CFAILURE}Error: failed to insert QILNMP ban-ips include into ${main_conf}.${CEND}" >&2
+      return 1
+    }
+  }
+  cat "${tmp_conf}" > "${main_conf}"
+  rm -f "${tmp_conf}"
+}
+
+QILNMP_security_remove_ban_ips_include() {
+  local main_conf tmp_conf
+
+  main_conf=$(QILNMP_security_main_conf)
+  [ -f "${main_conf}" ] || return 0
+  tmp_conf=$(mktemp /tmp/qilnmp-banips-conf.XXXXXX)
+  if grep -q 'QILNMP_BAN_IPS_BEGIN' "${main_conf}" && grep -q 'QILNMP_BAN_IPS_END' "${main_conf}"; then
+    sed '/QILNMP_BAN_IPS_BEGIN/,/QILNMP_BAN_IPS_END/d' "${main_conf}" > "${tmp_conf}"
+  else
+    sed '/^[[:space:]]*include[[:space:]]\+security\/qilnmp-ban-ips\.conf;[[:space:]]*$/d' "${main_conf}" > "${tmp_conf}"
+  fi
+  cat "${tmp_conf}" > "${main_conf}"
+  rm -f "${tmp_conf}"
 }
 
 QILNMP_security_ensure_include() {
@@ -828,6 +914,11 @@ QILNMP_security_uninstall() {
   QILNMP_security_backup_context "${backup_dir}"
 
   QILNMP_security_remove_include || {
+    QILNMP_security_rollback "${txn_dir}"
+    rm -rf "${txn_dir}"
+    return 1
+  }
+  QILNMP_security_remove_ban_ips_include || {
     QILNMP_security_rollback "${txn_dir}"
     rm -rf "${txn_dir}"
     return 1
@@ -1023,26 +1114,39 @@ QILNMP_security_ban_ip() {
     echo "${CFAILURE}Error: invalid IP address: ${ip}${CEND}" >&2
     return 1
   }
-  if [ "${ip}" == "127.0.0.1" ] || [ "${ip}" == "::1" ]; then
+  if [ "${ip}" == "127.0.0.1" ] || [ "${ip}" == "::1" ] || [ "${ip}" == "0:0:0:0:0:0:0:1" ] || [ "${ip}" == "::ffff:127.0.0.1" ]; then
     echo "${CFAILURE}Error: refusing to ban loopback address: ${ip}${CEND}" >&2
     return 1
   fi
 
   QILNMP_security_require_nginx || return 1
-  local ban_ips_file
+  QILNMP_security_ensure_ban_ips_include || return 1
+  local ban_ips_file lock_rc=0
   ban_ips_file=$(QILNMP_security_ban_ips_file)
   mkdir -p "$(dirname "${ban_ips_file}")"
   touch "${ban_ips_file}"
 
-  if ! grep -Fxq "deny ${ip};" "${ban_ips_file}"; then
-    echo "deny ${ip};" >> "${ban_ips_file}"
-    if QILNMP_security_test_nginx; then
-      QILNMP_security_reload_nginx >/dev/null 2>&1 || true
-    else
-      sed -i "\|^deny ${ip};\$|d" "${ban_ips_file}"
-      echo "${CFAILURE}Error: nginx configuration test failed while banning ${ip}.${CEND}" >&2
-      return 1
+  (
+    if command -v flock >/dev/null 2>&1; then
+      flock -w 10 9 || exit 1
     fi
+    if ! grep -Fxq "deny ${ip};" "${ban_ips_file}"; then
+      echo "deny ${ip};" >> "${ban_ips_file}"
+      if QILNMP_security_test_nginx; then
+        QILNMP_security_reload_nginx >/dev/null 2>&1 || true
+      else
+        sed -i "\|^deny ${ip};\$|d" "${ban_ips_file}"
+        exit 2
+      fi
+    fi
+  ) 9>"${ban_ips_file}.lock"
+  lock_rc=$?
+  if [ "${lock_rc}" -eq 2 ]; then
+    echo "${CFAILURE}Error: nginx configuration test failed while banning ${ip}.${CEND}" >&2
+    return 1
+  elif [ "${lock_rc}" -ne 0 ]; then
+    echo "${CFAILURE}Error: failed to acquire lock while banning ${ip}.${CEND}" >&2
+    return 1
   fi
 
   local fail2ban_client
@@ -1064,11 +1168,18 @@ QILNMP_security_unban_ip() {
 
   local ban_ips_file
   ban_ips_file=$(QILNMP_security_ban_ips_file)
-  if [ -f "${ban_ips_file}" ] && grep -Fxq "deny ${ip};" "${ban_ips_file}"; then
-    sed -i "\|^deny ${ip};\$|d" "${ban_ips_file}"
-    if QILNMP_security_test_nginx >/dev/null 2>&1; then
-      QILNMP_security_reload_nginx >/dev/null 2>&1 || true
-    fi
+  if [ -f "${ban_ips_file}" ]; then
+    (
+      if command -v flock >/dev/null 2>&1; then
+        flock -w 10 9 || exit 1
+      fi
+      if grep -Fxq "deny ${ip};" "${ban_ips_file}"; then
+        sed -i "\|^deny ${ip};\$|d" "${ban_ips_file}"
+        if QILNMP_security_test_nginx >/dev/null 2>&1; then
+          QILNMP_security_reload_nginx >/dev/null 2>&1 || true
+        fi
+      fi
+    ) 9>"${ban_ips_file}.lock" || true
   fi
 
   local fail2ban_client
@@ -1086,6 +1197,33 @@ QILNMP_security_unban_ip() {
   echo "${CSUCCESS}IP ${ip} unbanned successfully.${CEND}"
 }
 
+QILNMP_security_sync_whitelist_dependents() {
+  if [ "$(QILNMP_security_current_status)" == "enabled" ]; then
+    QILNMP_security_enable >/dev/null || return 1
+  fi
+  if type QILNMP_custom_rules_refresh_all >/dev/null 2>&1; then
+    QILNMP_custom_rules_refresh_all
+  fi
+  if type QILNMP_waf_load_defaults >/dev/null 2>&1; then
+    QILNMP_waf_load_defaults
+    if [ "${WAF_ENABLED:-0}" == "1" ] && [ "${WAF_MODE:-observe}" == "block" ] && [ "${WAF_F2B_ENABLED:-1}" == "1" ]; then
+      QILNMP_waf_render_fail2ban >/dev/null 2>&1 || true
+    fi
+  fi
+  if type QILNMP_panel_is_installed >/dev/null 2>&1 && QILNMP_panel_is_installed; then
+    QILNMP_panel_load_conf
+    if [ "${PANEL_ENABLED:-0}" == "1" ]; then
+      QILNMP_panel_sync_fail2ban "enabled" >/dev/null 2>&1 || true
+    fi
+  fi
+  if type QILNMP_hardening_sync_sshd_ignoreip >/dev/null 2>&1; then
+    QILNMP_hardening_sync_sshd_ignoreip >/dev/null 2>&1 || true
+  fi
+  if type QILNMP_realip_cdn_only_sync_all >/dev/null 2>&1; then
+    QILNMP_realip_cdn_only_sync_all >/dev/null 2>&1 && QILNMP_security_test_nginx >/dev/null 2>&1 && QILNMP_security_reload_nginx >/dev/null 2>&1 || true
+  fi
+}
+
 QILNMP_security_whitelist_add() {
   local raw="$1"
   local normalized
@@ -1101,18 +1239,32 @@ QILNMP_security_whitelist_add() {
     fi
     if QILNMP_security_is_valid_ip "${token}"; then
       QILNMP_security_unban_ip "${token}" >/dev/null 2>&1 || true
+    elif [[ "${token}" == */* ]] && command -v python3 >/dev/null 2>&1; then
+      local matched_ip
+      while IFS= read -r matched_ip; do
+        [ -n "${matched_ip}" ] && QILNMP_security_unban_ip "${matched_ip}" >/dev/null 2>&1 || true
+      done < <(
+        python3 - "${token}" $(QILNMP_security_list_nginx_banned_ips) 2>/dev/null << 'PYEOF'
+import ipaddress, sys
+try:
+    net = ipaddress.ip_network(sys.argv[1], strict=False)
+except ValueError:
+    sys.exit(0)
+for raw_ip in sys.argv[2:]:
+    try:
+        if ipaddress.ip_address(raw_ip) in net:
+            print(raw_ip)
+    except ValueError:
+        pass
+PYEOF
+      )
     fi
   done
 
   QILNMP_SECURITY_IGNOREIP=$(printf '%s\n' "${updated[@]}" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | paste -sd ' ' -)
   QILNMP_security_save_settings
 
-  if [ "$(QILNMP_security_current_status)" == "enabled" ]; then
-    QILNMP_security_enable >/dev/null || return 1
-  fi
-  if type QILNMP_custom_rules_refresh_all >/dev/null 2>&1; then
-    QILNMP_custom_rules_refresh_all
-  fi
+  QILNMP_security_sync_whitelist_dependents || return 1
 
   QILNMP_security_audit "添加白名单 IP/网段: ${normalized}"
   echo "${CSUCCESS}Whitelist updated: ${QILNMP_SECURITY_IGNOREIP}${CEND}"
@@ -1141,12 +1293,7 @@ QILNMP_security_whitelist_del() {
   QILNMP_SECURITY_IGNOREIP=$(printf '%s\n' "${next_list[@]}" | awk '!seen[$0]++' | paste -sd ' ' -)
   QILNMP_security_save_settings
 
-  if [ "$(QILNMP_security_current_status)" == "enabled" ]; then
-    QILNMP_security_enable >/dev/null || return 1
-  fi
-  if type QILNMP_custom_rules_refresh_all >/dev/null 2>&1; then
-    QILNMP_custom_rules_refresh_all
-  fi
+  QILNMP_security_sync_whitelist_dependents || return 1
 
   QILNMP_security_audit "移除白名单 IP/网段: ${target}"
   echo "${CSUCCESS}Whitelist updated: ${QILNMP_SECURITY_IGNOREIP}${CEND}"
@@ -1290,8 +1437,28 @@ QILNMP_security_status_json() {
     fi
   fi
 
+  local cidr_backend="nginx_only" cidr_ban_lines=""
+  if type QILNMP_cidr_detect_fw_backend >/dev/null 2>&1; then
+    cidr_backend=$(QILNMP_cidr_detect_fw_backend)
+    if [ -s "${QILNMP_CIDR_BAN_LIST:-/etc/qilnmp-security/cidr_bans.list}" ]; then
+      cidr_ban_lines=$(grep -vE '^\s*(#|$)' "${QILNMP_CIDR_BAN_LIST:-/etc/qilnmp-security/cidr_bans.list}" 2>/dev/null || true)
+    fi
+  fi
+
+  local stealth_enabled="0" sshd_f2b_enabled="0"
+  if type QILNMP_hardening_stealth_is_active >/dev/null 2>&1 && QILNMP_hardening_stealth_is_active; then
+    stealth_enabled="1"
+  fi
+  if type QILNMP_hardening_sshd_is_active >/dev/null 2>&1 && QILNMP_hardening_sshd_is_active; then
+    sshd_f2b_enabled="1"
+  fi
+
   if command -v python3 >/dev/null 2>&1; then
     J_CC_STATUS="${cc_status}" \
+    J_STEALTH_ENABLED="${stealth_enabled}" \
+    J_SSHD_F2B_ENABLED="${sshd_f2b_enabled}" \
+    J_CIDR_BACKEND="${cidr_backend}" \
+    J_CIDR_BANS="${cidr_ban_lines}" \
     J_BAN_MODE="${ban_mode}" \
     J_F2B_INSTALLED="${f2b_installed}" \
     J_F2B_SVC="${f2b_svc}" \
@@ -1576,6 +1743,10 @@ for line in os.environ.get("J_CUSTOM_RULES", "").splitlines():
     if len(parts) < 13:
         continue
     rid, rname, ren, rlog, rpaths, rmethod, rstatus, rfind, rmax, rban, ribots, rbmode, bcnt = parts[:13]
+    r_ref_mode = parts[13] if len(parts) > 13 and parts[13] else "any"
+    r_ref_pats = parts[14] if len(parts) > 14 else ""
+    r_ua_pats = parts[15] if len(parts) > 15 else ""
+    r_excl_paths = parts[16] if len(parts) > 16 else ""
     custom_rules.append({
         "id": rid,
         "name": rname,
@@ -1590,7 +1761,25 @@ for line in os.environ.get("J_CUSTOM_RULES", "").splitlines():
         "ignore_bots": ribots == "1",
         "ban_mode": rbmode,
         "banned_count": to_int(bcnt, 0),
+        "referer_mode": r_ref_mode,
+        "referer_patterns": r_ref_pats,
+        "ua_patterns": r_ua_pats,
+        "exclude_paths": split_csv(r_excl_paths),
         "jail_name": f"qilnmp-rule-{rid}",
+    })
+
+cidr_ban_items = []
+for line in os.environ.get("J_CIDR_BANS", "").splitlines():
+    if not line.strip():
+        continue
+    parts = line.split("|", 2)
+    c_cidr = parts[0].strip()
+    if not c_cidr:
+        continue
+    cidr_ban_items.append({
+        "cidr": c_cidr,
+        "created_at": parts[1].strip() if len(parts) > 1 else "",
+        "note": parts[2].strip() if len(parts) > 2 else "",
     })
 
 f2b_conf_root = os.environ.get("J_F2B_CONF_ROOT", "/etc/fail2ban")
@@ -1756,6 +1945,14 @@ payload = {
         },
         "log_path": os.environ.get("J_WAF_LOG", ""),
         "hit_count": to_int(os.environ.get("J_WAF_HITS"), 0),
+    },
+    "cidr_bans": {
+        "backend": os.environ.get("J_CIDR_BACKEND", "nginx_only"),
+        "items": cidr_ban_items,
+    },
+    "hardening": {
+        "stealth_enabled": os.environ.get("J_STEALTH_ENABLED") == "1",
+        "sshd_f2b_enabled": os.environ.get("J_SSHD_F2B_ENABLED") == "1",
     },
     "available_logs": split_csv(os.environ.get("J_AVAIL_LOGS", "")),
 }

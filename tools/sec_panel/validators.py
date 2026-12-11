@@ -112,10 +112,9 @@ def validate_ip(val: str, field: str = "ip") -> str:
         raise ValidationError(f"{field} 必须是字符串")
     token = val.strip()
     try:
-        ipaddress.ip_address(token)
+        return str(ipaddress.ip_address(token))
     except ValueError:
         raise ValidationError(f"无效的 IP 地址: {token}")
-    return token
 
 
 def validate_ip_or_cidr(val: str, field: str = "ip") -> str:
@@ -130,6 +129,44 @@ def validate_ip_or_cidr(val: str, field: str = "ip") -> str:
     except ValueError:
         raise ValidationError(f"无效的 IP 或网段格式: {token}")
     return token
+
+
+def validate_ban_cidr(val: Any) -> str:
+    """Normalize and validate an IPv4/IPv6 CIDR block for manual range banning."""
+    if not isinstance(val, str):
+        raise ValidationError("IP 网段格式无效")
+    raw = val.strip()
+    if not raw:
+        raise ValidationError("请输入要封禁的 IP 网段（如 185.220.101.0/24 或 185.220.101.x）")
+
+    m3 = re.match(r"^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.[xX*]$", raw)
+    m2 = re.match(r"^(\d{1,3})\.(\d{1,3})\.[xX*]\.[xX*]$", raw)
+    if m3:
+        candidate = f"{m3.group(1)}.{m3.group(2)}.{m3.group(3)}.0/24"
+    elif m2:
+        candidate = f"{m2.group(1)}.{m2.group(2)}.0.0/16"
+    else:
+        candidate = raw
+
+    try:
+        net = ipaddress.ip_network(candidate, strict=False)
+    except ValueError:
+        raise ValidationError(f"无效的 IP 网段格式: {raw}")
+
+    if net.is_loopback or net.is_unspecified or net.is_multicast or net.is_link_local:
+        raise ValidationError(f"禁止封禁环回或系统保留网段: {net}")
+    if net.version == 4 and net.prefixlen < 16:
+        raise ValidationError(f"为防止误封过宽范围，IPv4 封禁网段最小前缀为 /16（当前 /{net.prefixlen}）")
+    if net.version == 6 and net.prefixlen < 32:
+        raise ValidationError(f"为防止误封过宽范围，IPv6 封禁网段最小前缀为 /32（当前 /{net.prefixlen}）")
+    return str(net)
+
+
+def validate_cidr_note(val: Any) -> str:
+    if val is None:
+        return ""
+    cleaned = re.sub(r"[|;'\"\\`$\r\n]+", "", str(val)).strip()
+    return cleaned[:40]
 
 
 def validate_ignoreip_list(raw) -> str:
@@ -335,6 +372,16 @@ def validate_custom_rule(body: Dict) -> Dict:
     bantime = validate_bantime(body.get("bantime", 3600))
     ignore_bots = "1" if body.get("ignore_bots", True) else "0"
     ban_mode = validate_ban_mode(str(body.get("ban_mode") or "auto"))
+    referer_mode = str(body.get("referer_mode") or "any").strip().lower()
+    if referer_mode not in ("any", "empty", "match", "exclude"):
+        raise ValidationError("Referer 条件仅支持 any、empty、match 或 exclude")
+    referer_patterns = validate_waf_pattern_list(body.get("referer_patterns") or "", "Referer 关键词")
+    if referer_mode in ("match", "exclude") and not referer_patterns:
+        raise ValidationError("选择匹配或排除 Referer 关键词时，请填写至少一条 Referer 关键词")
+    ua_patterns = validate_waf_pattern_list(body.get("ua_patterns") or "", "User-Agent 关键词")
+    exclude_paths = validate_sensitive_paths(body.get("exclude_paths") or "")
+    if exclude_paths and len(exclude_paths.split(",")) > 20:
+        raise ValidationError("单条规则最多支持 20 个豁免 URI 路径")
     return {
         "id": rid,
         "name": name,
@@ -348,6 +395,10 @@ def validate_custom_rule(body: Dict) -> Dict:
         "bantime": bantime,
         "ignore_bots": ignore_bots,
         "ban_mode": ban_mode,
+        "referer_mode": referer_mode,
+        "referer_patterns": referer_patterns,
+        "ua_patterns": ua_patterns,
+        "exclude_paths": exclude_paths,
     }
 
 

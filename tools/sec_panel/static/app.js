@@ -109,6 +109,21 @@
     const appView = $("app-view");
     if (loginView) loginView.classList.add("hidden");
     if (appView) appView.classList.remove("hidden");
+    if ($("client-ip-text") && state.clientIp) {
+      $("client-ip-text").textContent = state.clientIp;
+    }
+  }
+
+  function setStatusError(msg) {
+    const banner = $("status-error-banner");
+    const txt = $("status-error-text");
+    if (!banner) return;
+    if (msg) {
+      if (txt) txt.textContent = `状态数据加载失败: ${msg}`;
+      banner.classList.remove("hidden");
+    } else {
+      banner.classList.add("hidden");
+    }
   }
 
   function switchTab(tabName) {
@@ -126,7 +141,12 @@
 
   function renderOverview(data) {
     const cc = data.cc || {};
+    const waf = data.waf || {};
+    const stats = data.security_stats || {};
+    const res = data.resources || {};
     const ccEnabled = cc.status === "enabled";
+    const wafEnabled = Boolean(waf.enabled);
+
     const topBadge = $("top-cc-badge");
     if (topBadge) {
       topBadge.className = `badge ${ccEnabled ? "badge-success" : "badge-warn"}`;
@@ -135,13 +155,21 @@
 
     const ovCc = $("ov-cc-status");
     if (ovCc) {
-      ovCc.textContent = ccEnabled ? "已开启" : "未启用";
-      ovCc.className = ccEnabled ? "badge badge-success" : "badge badge-warn";
+      if (ccEnabled && wafEnabled && waf.mode === "block") {
+        ovCc.textContent = "已全开";
+        ovCc.className = "badge badge-success";
+      } else if (ccEnabled || wafEnabled) {
+        ovCc.textContent = "已开启";
+        ovCc.className = ccEnabled ? "badge badge-success" : "badge badge-warn";
+      } else {
+        ovCc.textContent = "未启用";
+        ovCc.className = "badge badge-warn";
+      }
     }
     const ovCcMeta = $("ov-cc-meta");
     if (ovCcMeta) {
-      const f2b = cc.fail2ban_service || "unknown";
-      ovCcMeta.textContent = `封禁模式: ${cc.ban_mode || "auto"} | Fail2ban: ${f2b}`;
+      const wafTag = !wafEnabled ? "关闭" : waf.mode === "block" ? "拦截" : "观察";
+      ovCcMeta.textContent = `CC: ${ccEnabled ? "开" : "停"} · WAF: ${wafTag} · 模式: ${cc.ban_mode || "auto"}`;
     }
 
     const toggleBtn = $("btn-toggle-cc");
@@ -150,26 +178,62 @@
       toggleBtn.className = ccEnabled ? "btn btn-warn" : "btn btn-primary";
     }
 
+    const todayTotal = Number(stats.today_total || 0);
+    const yestTotal = Number(stats.yesterday_total || 0);
+    const todayWafBlk = Number(stats.today_waf_blocks || 0);
+    const todayWafObs = Number(stats.today_waf_observes || 0);
+    const todayF2b = Number(stats.today_f2b_bans || 0);
+    if ($("ov-today-attacks")) $("ov-today-attacks").textContent = `${todayTotal.toLocaleString()} 次`;
+    const deltaEl = $("ov-today-delta");
+    if (deltaEl) {
+      if (yestTotal > 0 || todayTotal > 0) {
+        const diff = todayTotal - yestTotal;
+        deltaEl.classList.remove("hidden");
+        if (diff > 0) {
+          deltaEl.className = "badge badge-danger num";
+          deltaEl.textContent = `↑ ${diff}`;
+        } else if (diff < 0) {
+          deltaEl.className = "badge badge-success num";
+          deltaEl.textContent = `↓ ${Math.abs(diff)}`;
+        } else {
+          deltaEl.className = "badge num";
+          deltaEl.textContent = "持平昨日";
+        }
+      } else {
+        deltaEl.classList.add("hidden");
+      }
+    }
+    if ($("ov-today-meta")) {
+      $("ov-today-meta").textContent = `WAF拦截 ${todayWafBlk} · 观察 ${todayWafObs} · 拉黑 ${todayF2b}`;
+    }
+
     const mergedBans = cc.banned_ips?.merged || [];
-    if ($("ov-ban-count")) $("ov-ban-count").textContent = String(mergedBans.length);
+    const stub = stats.stub_status || {};
+    if (stub.available) {
+      if ($("ov-req-label")) $("ov-req-label").textContent = "Nginx 累计请求";
+      if ($("ov-nginx-requests")) $("ov-nginx-requests").textContent = `${Number(stub.requests || 0).toLocaleString()} 次`;
+      if ($("ov-nginx-meta")) $("ov-nginx-meta").textContent = `活跃 ${stub.active || 0} 连接 · 已封禁 ${mergedBans.length} IP`;
+    } else {
+      if ($("ov-req-label")) $("ov-req-label").textContent = "当前已封禁 IP";
+      if ($("ov-nginx-requests")) $("ov-nginx-requests").textContent = `${mergedBans.length} 个`;
+      if ($("ov-nginx-meta")) $("ov-nginx-meta").textContent = "Fail2ban 与 Nginx 7层合计";
+    }
 
     const sites = data.tamper?.sites || [];
     const protectedCnt = sites.filter((s) => s.nginx_isolation && s.core_locked).length;
-    if ($("ov-tamper-count")) $("ov-tamper-count").textContent = `${protectedCnt} / ${sites.length}`;
-
     const realipGlobal = data.realip?.global || {};
     const realipSites = data.realip?.sites || [];
-    const ovRealip = $("ov-realip-status");
-    const ovRealipMeta = $("ov-realip-meta");
-    if (ovRealip) {
-      const active = Boolean(realipGlobal.enabled || realipSites.some((s) => s.mode === "enabled"));
-      ovRealip.textContent = active ? "已配置" : "直连模式";
-      ovRealip.className = active ? "badge badge-success" : "badge";
+    const realipActive = Boolean(realipGlobal.enabled || realipSites.some((s) => s.mode === "enabled"));
+    const upSec = Number(res.uptime_sec || 0);
+    if ($("ov-uptime-val")) {
+      if (upSec >= 86400) $("ov-uptime-val").textContent = `${Math.floor(upSec / 86400)} 天`;
+      else if (upSec >= 3600) $("ov-uptime-val").textContent = `${Math.floor(upSec / 3600)} 小时`;
+      else if (upSec > 0) $("ov-uptime-val").textContent = `${Math.max(1, Math.floor(upSec / 60))} 分钟`;
+      else $("ov-uptime-val").textContent = "-";
     }
-    if (ovRealipMeta) {
-      ovRealipMeta.textContent = realipGlobal.enabled
-        ? `全局: ${realipGlobal.provider} (${realipGlobal.header})`
-        : `独立站点规则: ${realipSites.length} 个`;
+    if ($("ov-tamper-meta")) {
+      const cdnTxt = realipGlobal.enabled ? realipGlobal.provider : realipActive ? "按站启用" : "直连";
+      $("ov-tamper-meta").textContent = `防篡改 ${protectedCnt}/${sites.length} · CDN: ${cdnTxt}`;
     }
 
     const warnBox = $("ov-accesslog-warn");
@@ -183,7 +247,6 @@
       }
     }
 
-    const waf = data.waf || {};
     const ovWaf = $("ov-waf-badge");
     if (ovWaf) {
       if (!waf.enabled) {
@@ -198,7 +261,185 @@
       }
     }
 
-    renderResources(data.resources || {});
+    const hard = data.hardening || {};
+    const stealthBtn = $("btn-toggle-stealth");
+    if (stealthBtn) {
+      const sOn = Boolean(hard.stealth_enabled);
+      stealthBtn.textContent = sOn ? "防IP直连(444): 已开启" : "防IP直连(444): 未开启";
+      stealthBtn.className = sOn ? "btn btn-sm btn-primary" : "btn btn-sm";
+    }
+    const sshBtn = $("btn-toggle-sshd-f2b");
+    if (sshBtn) {
+      const sshOn = Boolean(hard.sshd_f2b_enabled);
+      sshBtn.textContent = sshOn ? "SSH防爆破: 已开启" : "SSH防爆破: 未开启";
+      sshBtn.className = sshOn ? "btn btn-sm btn-primary" : "btn btn-sm";
+    }
+
+    renderAttackTrend(stats.trend_24h || {});
+    renderResources(res);
+  }
+
+  function svgEl(tag, attrs, text) {
+    const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+    if (attrs) {
+      Object.entries(attrs).forEach(([k, v]) => node.setAttribute(k, String(v)));
+    }
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+  }
+
+  function smoothSvgPath(pts, maxY) {
+    if (!pts.length) return "";
+    if (pts.length === 1) return `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+    let d = `M ${pts[0].x.toFixed(1)} ${pts[0].y.toFixed(1)}`;
+    for (let i = 0; i < pts.length - 1; i++) {
+      const p0 = pts[Math.max(0, i - 1)];
+      const p1 = pts[i];
+      const p2 = pts[i + 1];
+      const p3 = pts[Math.min(pts.length - 1, i + 2)];
+      const cp1x = p1.x + (p2.x - p0.x) / 6;
+      const cp1y = Math.min(maxY, Math.max(8, p1.y + (p2.y - p0.y) / 6));
+      const cp2x = p2.x - (p3.x - p1.x) / 6;
+      const cp2y = Math.min(maxY, Math.max(8, p2.y - (p3.y - p1.y) / 6));
+      d += ` C ${cp1x.toFixed(1)} ${cp1y.toFixed(1)}, ${cp2x.toFixed(1)} ${cp2y.toFixed(1)}, ${p2.x.toFixed(1)} ${p2.y.toFixed(1)}`;
+    }
+    return d;
+  }
+
+  function renderAttackTrend(trend) {
+    const svg = $("ov-trend-svg");
+    const tip = $("ov-trend-tooltip");
+    const sumBadge = $("ov-trend-summary");
+    if (!svg) return;
+
+    const labels = Array.isArray(trend.labels) && trend.labels.length === 24
+      ? trend.labels
+      : Array.from({ length: 24 }, (_, i) => `${String(i).padStart(2, "0")}:00`);
+    const wafHits = Array.isArray(trend.waf_hits) && trend.waf_hits.length === 24 ? trend.waf_hits : new Array(24).fill(0);
+    const f2bBans = Array.isArray(trend.f2b_bans) && trend.f2b_bans.length === 24 ? trend.f2b_bans : new Array(24).fill(0);
+
+    if (sumBadge) {
+      sumBadge.textContent = `24h: WAF ${Number(trend.total_waf_24h || 0)} · 拉黑 ${Number(trend.total_f2b_24h || 0)}`;
+    }
+
+    svg.textContent = "";
+    const W = 760;
+    const H = 210;
+    const padL = 44;
+    const padR = 16;
+    const padT = 16;
+    const padB = 30;
+    const plotW = W - padL - padR;
+    const plotH = H - padT - padB;
+    const baseY = padT + plotH;
+
+    const maxVal = Math.max(4, ...wafHits, ...f2bBans);
+    const yTicks = 4;
+
+    // Gradient definition for WAF area
+    const defs = svgEl("defs");
+    const grad = svgEl("linearGradient", { id: "wafAreaGrad", x1: "0", y1: "0", x2: "0", y2: "1" });
+    grad.appendChild(svgEl("stop", { offset: "0%", "stop-color": "#2563eb", "stop-opacity": "0.22" }));
+    grad.appendChild(svgEl("stop", { offset: "100%", "stop-color": "#2563eb", "stop-opacity": "0.01" }));
+    defs.appendChild(grad);
+    svg.appendChild(defs);
+
+    // Horizontal grid & Y labels
+    for (let i = 0; i <= yTicks; i++) {
+      const ratio = i / yTicks;
+      const y = baseY - ratio * plotH;
+      const val = Math.round(maxVal * ratio);
+      svg.appendChild(svgEl("line", {
+        x1: padL,
+        y1: y.toFixed(1),
+        x2: W - padR,
+        y2: y.toFixed(1),
+        stroke: "#e2e8f0",
+        "stroke-dasharray": i === 0 ? "none" : "3 3",
+        "stroke-width": "1",
+      }));
+      svg.appendChild(svgEl("text", {
+        x: padL - 8,
+        y: (y + 3.5).toFixed(1),
+        "text-anchor": "end",
+        fill: "#64748b",
+        "font-size": "10.5",
+        "font-family": "ui-monospace, monospace",
+      }, val));
+    }
+
+    const xAt = (idx) => padL + (idx / 23) * plotW;
+    const yAt = (v) => baseY - (Math.max(0, Number(v || 0)) / maxVal) * plotH;
+
+    // X-axis hour ticks every 3 hours + last point
+    for (let i = 0; i < 24; i++) {
+      if (i % 3 === 0 || i === 23) {
+        svg.appendChild(svgEl("text", {
+          x: xAt(i).toFixed(1),
+          y: H - 8,
+          "text-anchor": i === 0 ? "start" : i === 23 ? "end" : "middle",
+          fill: "#64748b",
+          "font-size": "10.5",
+          "font-family": "ui-monospace, monospace",
+        }, labels[i]));
+      }
+    }
+
+    const wafPts = wafHits.map((v, i) => ({ x: xAt(i), y: yAt(v), v: Number(v || 0) }));
+    const f2bPts = f2bBans.map((v, i) => ({ x: xAt(i), y: yAt(v), v: Number(v || 0) }));
+
+    const wafLineD = smoothSvgPath(wafPts, baseY);
+    const wafAreaD = `${wafLineD} L ${wafPts[23].x.toFixed(1)} ${baseY.toFixed(1)} L ${wafPts[0].x.toFixed(1)} ${baseY.toFixed(1)} Z`;
+    svg.appendChild(svgEl("path", { d: wafAreaD, fill: "url(#wafAreaGrad)" }));
+    svg.appendChild(svgEl("path", { d: wafLineD, fill: "none", stroke: "#2563eb", "stroke-width": "2.2", "stroke-linecap": "round" }));
+
+    const f2bLineD = smoothSvgPath(f2bPts, baseY);
+    svg.appendChild(svgEl("path", { d: f2bLineD, fill: "none", stroke: "#0f766e", "stroke-width": "2.2", "stroke-linecap": "round" }));
+
+    const hoverGuide = svgEl("line", {
+      x1: 0,
+      y1: padT,
+      x2: 0,
+      y2: baseY,
+      stroke: "#94a3b8",
+      "stroke-dasharray": "3 3",
+      "stroke-width": "1",
+      visibility: "hidden",
+    });
+    svg.appendChild(hoverGuide);
+
+    wafPts.forEach((pt, idx) => {
+      svg.appendChild(svgEl("circle", { cx: pt.x.toFixed(1), cy: pt.y.toFixed(1), r: "2.8", fill: "#2563eb", stroke: "#ffffff", "stroke-width": "1.2" }));
+      const fPt = f2bPts[idx];
+      svg.appendChild(svgEl("circle", { cx: fPt.x.toFixed(1), cy: fPt.y.toFixed(1), r: "2.8", fill: "#0f766e", stroke: "#ffffff", "stroke-width": "1.2" }));
+
+      const bandW = plotW / 23;
+      const hitRect = svgEl("rect", {
+        x: Math.max(padL, pt.x - bandW / 2).toFixed(1),
+        y: padT,
+        width: bandW.toFixed(1),
+        height: plotH,
+        fill: "transparent",
+        style: "cursor: crosshair;",
+      });
+      hitRect.addEventListener("mouseenter", () => {
+        hoverGuide.setAttribute("x1", pt.x.toFixed(1));
+        hoverGuide.setAttribute("x2", pt.x.toFixed(1));
+        hoverGuide.setAttribute("visibility", "visible");
+        if (tip) {
+          tip.textContent = `${labels[idx]} · WAF ${pt.v} 次 · 拉黑 ${fPt.v} 次`;
+          tip.style.left = `${(pt.x / W) * 100}%`;
+          tip.style.top = `${(Math.min(pt.y, fPt.y) / H) * 100}%`;
+          tip.classList.remove("hidden");
+        }
+      });
+      svg.appendChild(hitRect);
+    });
+
+    svg.onmouseleave = () => {
+      hoverGuide.setAttribute("visibility", "hidden");
+      if (tip) tip.classList.add("hidden");
+    };
   }
 
   function fmtBytes(bytes) {
@@ -532,6 +773,10 @@
     if ($("rule-method")) $("rule-method").value = rule.method || "ALL";
     if ($("rule-paths")) $("rule-paths").value = Array.isArray(rule.paths) ? rule.paths.join(",") : (rule.paths || "");
     if ($("rule-status")) $("rule-status").value = rule.status || "ANY";
+    if ($("rule-referer-mode")) $("rule-referer-mode").value = rule.referer_mode || "any";
+    if ($("rule-referer-patterns")) $("rule-referer-patterns").value = rule.referer_patterns || "";
+    if ($("rule-ua-patterns")) $("rule-ua-patterns").value = rule.ua_patterns || "";
+    if ($("rule-exclude-paths")) $("rule-exclude-paths").value = Array.isArray(rule.exclude_paths) ? rule.exclude_paths.join(",") : (rule.exclude_paths || "");
     if ($("rule-logpath")) $("rule-logpath").value = rule.logpath || "/data/wwwlogs/*nginx.log";
     if ($("rule-findtime")) $("rule-findtime").value = String(rule.findtime ?? 60);
     if ($("rule-maxretry")) $("rule-maxretry").value = String(rule.maxretry ?? 5);
@@ -572,11 +817,19 @@
       tr.appendChild(el("td", { className: "mono" }, rule.logpath));
 
       const tdCond = el("td");
+      const refTagMap = { empty: "空Referer", match: `Ref含:${rule.referer_patterns || "-"}`, exclude: `Ref不含:${rule.referer_patterns || "-"}` };
+      const extraParts = [];
+      if (rule.referer_mode && rule.referer_mode !== "any") extraParts.push(refTagMap[rule.referer_mode] || rule.referer_mode);
+      if (rule.ua_patterns) extraParts.push(`UA:${rule.ua_patterns}`);
+      if (rule.exclude_paths && rule.exclude_paths.length > 0) extraParts.push(`豁免:${rule.exclude_paths.join(",")}`);
       tdCond.appendChild(el("div", { className: "mono" }, `${rule.method} | 状态码: ${rule.status}`));
       const pathDisplay = !rule.paths || rule.paths.length === 0 || (rule.paths.length === 1 && rule.paths[0] === "*")
         ? "全站任意路径 (*)"
         : rule.paths.join(", ");
       tdCond.appendChild(el("div", { className: "mono field-hint", style: "margin-top: 2px;" }, pathDisplay));
+      if (extraParts.length > 0) {
+        tdCond.appendChild(el("div", { className: "mono field-hint", style: "margin-top: 2px; color: var(--accent);" }, extraParts.join(" · ")));
+      }
       tr.appendChild(tdCond);
 
       const banTxt = rule.bantime === -1 ? "永久" : `${rule.bantime}秒`;
@@ -992,7 +1245,74 @@
       }
     }
 
+    renderCidrBans(data);
     renderBannedTable(data);
+  }
+
+  function formatCidrBackendLabel(backend) {
+    const map = {
+      ufw: "ufw + Nginx 7层",
+      firewalld: "firewalld + Nginx 7层",
+      iptables: "iptables + Nginx 7层",
+      nginx_only: "仅 Nginx 7层",
+    };
+    return map[backend] || "Nginx 7层";
+  }
+
+  function renderCidrBans(data) {
+    const info = data.cidr_bans || {};
+    const backend = info.backend || "nginx_only";
+    const items = info.items || [];
+    const backendLabel = formatCidrBackendLabel(backend);
+
+    const bBadge = $("cidr-backend-badge");
+    if (bBadge) {
+      bBadge.className = `badge ${backend === "nginx_only" ? "badge-warn" : "badge-success"}`;
+      bBadge.textContent = `生效后端: ${backendLabel}`;
+    }
+    if ($("cidr-total-badge")) $("cidr-total-badge").textContent = `共 ${items.length} 条`;
+
+    const tbody = $("cidr-bans-tbody");
+    if (!tbody) return;
+    tbody.textContent = "";
+
+    if (items.length === 0) {
+      const tr = el("tr");
+      const td = el("td", { colspan: "5" });
+      td.appendChild(el("div", { className: "empty-state" }, "暂无永久封禁网段；遇到同段恶意代理可在此直接整段阻断。"));
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    items.forEach((it) => {
+      const tr = el("tr");
+      tr.appendChild(el("td", { className: "mono" }, it.cidr));
+      tr.appendChild(el("td", null, it.note || "-"));
+      tr.appendChild(el("td", { className: "mono" }, it.created_at || "-"));
+
+      const tdLayer = el("td");
+      tdLayer.appendChild(el("span", { className: "badge" }, backendLabel));
+      tr.appendChild(tdLayer);
+
+      const tdOp = el("td");
+      const unbanBtn = el("button", { type: "button", className: "btn btn-sm" }, "解封网段");
+      unbanBtn.addEventListener("click", async () => {
+        if (!window.confirm(`确认从防火墙与 Nginx 中解封网段 ${it.cidr}？`)) return;
+        try {
+          await withBusy(unbanBtn, "解封中", async () => {
+            await apiFetch("api/ips/cidr-unban", { method: "POST", body: { cidr: it.cidr } });
+          });
+          toast(`已解封网段: ${it.cidr}`);
+          await refreshStatus();
+        } catch (err) {
+          toast(err.message, "err");
+        }
+      });
+      tdOp.appendChild(unbanBtn);
+      tr.appendChild(tdOp);
+      tbody.appendChild(tr);
+    });
   }
 
   function parseBanTimeMs(ts) {
@@ -1238,20 +1558,26 @@
   }
 
   async function refreshStatus() {
-    const data = await apiFetch("api/status");
-    state.statusData = data;
-    if (data.client_ip) {
-      state.clientIp = data.client_ip;
-      if ($("client-ip-text")) $("client-ip-text").textContent = state.clientIp;
+    try {
+      const data = await apiFetch("api/status");
+      state.statusData = data;
+      if (data.client_ip) {
+        state.clientIp = data.client_ip;
+        if ($("client-ip-text")) $("client-ip-text").textContent = state.clientIp;
+      }
+      renderOverview(data);
+      renderCcForm(data);
+      renderCustomRules(data);
+      renderSystemF2bJails(data);
+      renderWafSection(data);
+      renderTamperAndRealip(data);
+      renderIpLists(data);
+      renderPanelSettings(data);
+      setStatusError("");
+    } catch (err) {
+      setStatusError(err?.message || "无法获取后台状态，请检查服务或刷新重试");
+      throw err;
     }
-    renderOverview(data);
-    renderCcForm(data);
-    renderCustomRules(data);
-    renderSystemF2bJails(data);
-    renderWafSection(data);
-    renderTamperAndRealip(data);
-    renderIpLists(data);
-    renderPanelSettings(data);
   }
 
   async function loadLogs(showNotice = false) {
@@ -1481,7 +1807,11 @@
           state.clientIp = data.client_ip || "";
           if ($("login-pass")) $("login-pass").value = "";
           showApp();
-          await refreshStatus();
+          try {
+            await refreshStatus();
+          } catch (statusErr) {
+            toast(statusErr?.message || "状态数据加载失败", "err");
+          }
         } catch (err) {
           if (errBox) {
             errBox.textContent = err.message;
@@ -1502,6 +1832,15 @@
         await withBusy($("btn-refresh-all"), "刷新中", refreshStatus);
         if (state.activeTab === "logs") await loadLogs();
         toast("状态数据已刷新");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-retry-status")?.addEventListener("click", async () => {
+      try {
+        await withBusy($("btn-retry-status"), "重试中...", refreshStatus);
+        toast("状态数据已恢复");
       } catch (err) {
         toast(err.message, "err");
       }
@@ -1538,6 +1877,37 @@
           await apiFetch("api/cc/toggle", { method: "POST", body: { action: nextAction } });
         });
         toast(enabled ? "防 CC 模块已暂停" : "防 CC 与自动拉黑已开启");
+        await refreshStatus();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-toggle-stealth")?.addEventListener("click", async () => {
+      const cur = Boolean(state.statusData?.hardening?.stealth_enabled);
+      const nextVal = !cur;
+      if (nextVal && !window.confirm("开启后，直接访问服务器 IP 或未绑定域名的 80/443 请求将被静默断连/拒绝 TLS 握手（127.0.0.1 本机状态监控不受影响）。确认开启？")) {
+        return;
+      }
+      try {
+        await withBusy($("btn-toggle-stealth"), "处理中...", async () => {
+          await apiFetch("api/hardening/stealth", { method: "POST", body: { enabled: nextVal } });
+        });
+        toast(nextVal ? "已开启 Nginx 防 IP 直连隐身 (444)" : "已关闭 Nginx 防 IP 直连隐身");
+        await refreshStatus();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-toggle-sshd-f2b")?.addEventListener("click", async () => {
+      const cur = Boolean(state.statusData?.hardening?.sshd_f2b_enabled);
+      const nextVal = !cur;
+      try {
+        await withBusy($("btn-toggle-sshd-f2b"), "处理中...", async () => {
+          await apiFetch("api/hardening/sshd-f2b", { method: "POST", body: { enabled: nextVal } });
+        });
+        toast(nextVal ? "已开启 SSH 登录 Fail2ban 防爆破保护" : "已关闭 QILNMP 托管的 SSH Fail2ban 规则");
         await refreshStatus();
       } catch (err) {
         toast(err.message, "err");
@@ -1636,6 +2006,40 @@
         maxretry: 30,
         bantime: 3600,
         ignore_bots: true,
+        referer_mode: "any",
+        referer_patterns: "",
+        ua_patterns: "",
+        exclude_paths: "",
+      },
+      emptyref: {
+        id: "empty-ref-guard",
+        name: "空 Referer 全站防采集",
+        method: "ALL",
+        paths: "*",
+        status: "ANY",
+        findtime: 300,
+        maxretry: 30,
+        bantime: 604800,
+        ignore_bots: true,
+        referer_mode: "empty",
+        referer_patterns: "",
+        ua_patterns: "",
+        exclude_paths: "/wp-admin/,/api/auth/status,/api/image-proxy",
+      },
+      ajaxbot: {
+        id: "ajax-bot-guard",
+        name: "假 UA / 429 接口联动封禁",
+        method: "POST",
+        paths: "/wp-admin/admin-ajax.php",
+        status: "429,403,500",
+        findtime: 120,
+        maxretry: 2,
+        bantime: 604800,
+        ignore_bots: true,
+        referer_mode: "any",
+        referer_patterns: "",
+        ua_patterns: "Chrome/131.",
+        exclude_paths: "/wp-admin/",
       },
     };
 
@@ -1656,6 +2060,10 @@
         method: "ALL",
         paths: "",
         status: "ANY",
+        referer_mode: "any",
+        referer_patterns: "",
+        ua_patterns: "",
+        exclude_paths: "",
         logpath: curLog,
         findtime: 60,
         maxretry: 5,
@@ -1674,6 +2082,10 @@
         method: $("rule-method")?.value || "ALL",
         paths: $("rule-paths")?.value?.trim() || "*",
         status: $("rule-status")?.value?.trim() || "ANY",
+        referer_mode: $("rule-referer-mode")?.value || "any",
+        referer_patterns: $("rule-referer-patterns")?.value?.trim() || "",
+        ua_patterns: $("rule-ua-patterns")?.value?.trim() || "",
+        exclude_paths: $("rule-exclude-paths")?.value?.trim() || "",
         logpath: $("rule-logpath")?.value?.trim(),
         findtime: Number($("rule-findtime")?.value),
         maxretry: Number($("rule-maxretry")?.value),
@@ -1835,6 +2247,35 @@
         });
         if ($("ban-input")) $("ban-input").value = "";
         toast(`已封禁恶意 IP: ${ip}`);
+        await refreshStatus();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-cidr-ban")?.addEventListener("click", async () => {
+      const cidr = $("cidr-ban-input")?.value?.trim() || "";
+      const note = $("cidr-ban-note")?.value?.trim() || "";
+      if (!cidr) return toast("请输入要封禁的 IP 网段（如 185.220.101.0/24 或 185.220.101.x）", "err");
+      try {
+        await withBusy($("btn-cidr-ban"), "封禁中...", async () => {
+          await apiFetch("api/ips/cidr-ban", { method: "POST", body: { cidr, note } });
+        });
+        if ($("cidr-ban-input")) $("cidr-ban-input").value = "";
+        if ($("cidr-ban-note")) $("cidr-ban-note").value = "";
+        toast(`已永久封禁网段: ${cidr}`);
+        await refreshStatus();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+
+    $("btn-cidr-sync")?.addEventListener("click", async () => {
+      try {
+        await withBusy($("btn-cidr-sync"), "同步中...", async () => {
+          await apiFetch("api/ips/cidr-sync", { method: "POST", body: {} });
+        });
+        toast("网段黑名单已重新同步至 Nginx 与系统防火墙");
         await refreshStatus();
       } catch (err) {
         toast(err.message, "err");
@@ -2039,6 +2480,37 @@
         toast(err.message, "err");
       }
     });
+
+    $("btn-export-config")?.addEventListener("click", async () => {
+      try {
+        await withBusy($("btn-export-config"), "打包中...", async () => {
+          const resp = await fetch("api/config/export", { credentials: "same-origin" });
+          if (!resp.ok) {
+            let msg = `导出失败 (HTTP ${resp.status})`;
+            try {
+              const errJson = await resp.json();
+              if (errJson?.msg || errJson?.message) msg = errJson.msg || errJson.message;
+            } catch (_e) {}
+            throw new Error(msg);
+          }
+          const blob = await resp.blob();
+          const disp = resp.headers.get("Content-Disposition") || "";
+          const m = disp.match(/filename="([^"]+)"/);
+          const filename = m ? m[1] : "qilnmp-security-rules.tar.gz";
+          const url = URL.createObjectURL(blob);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+        });
+        toast("安全规则备份压缩包已开始下载");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
   }
 
   async function updatePanelBind(btn, bindMode) {
@@ -2058,18 +2530,26 @@
 
   async function bootstrap() {
     bindEvents();
+    let authenticated = false;
     try {
       const me = await apiFetch("api/auth/me");
       if (me && me.authenticated) {
+        authenticated = true;
         state.csrfToken = me.csrf_token || "";
         state.clientIp = me.client_ip || "";
         showApp();
-        await refreshStatus();
       } else {
         showLogin();
       }
     } catch (_e) {
       showLogin();
+    }
+    if (authenticated) {
+      try {
+        await refreshStatus();
+      } catch (err) {
+        toast(err?.message || "状态数据加载失败", "err");
+      }
     }
   }
 

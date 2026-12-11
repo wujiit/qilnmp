@@ -44,6 +44,21 @@ QILNMP_realip_is_valid_cidr() {
   elif [[ "${token}" =~ ^[0-9A-Fa-f:]+(/([0-9]|[1-9][0-9]|1[01][0-9]|12[0-8]))?$ ]] && [[ "${token}" == *:* ]]; then
     return 0
   fi
+  if [ -n "${web_install_dir:-}" ]; then
+    local main_conf="${web_install_dir}/conf/nginx.conf"
+    if [ -f "${main_conf}" ] && grep -qE '^[[:space:]]*set_real_ip_from[[:space:]]+' "${main_conf}" 2>/dev/null; then
+      return 0
+    fi
+    if [ -d "${web_install_dir}/conf/vhost" ]; then
+      local vf
+      for vf in "${web_install_dir}/conf/vhost"/*.conf; do
+        [ -f "${vf}" ] || continue
+        if grep -qE '^[[:space:]]*set_real_ip_from[[:space:]]+' "${vf}" 2>/dev/null; then
+          return 0
+        fi
+      done
+    fi
+  fi
   return 1
 }
 
@@ -177,6 +192,21 @@ QILNMP_realip_any_active() {
       fi
     done
   fi
+  if [ -n "${web_install_dir:-}" ]; then
+    local main_conf="${web_install_dir}/conf/nginx.conf"
+    if [ -f "${main_conf}" ] && grep -qE '^[[:space:]]*set_real_ip_from[[:space:]]+' "${main_conf}" 2>/dev/null; then
+      return 0
+    fi
+    if [ -d "${web_install_dir}/conf/vhost" ]; then
+      local vf
+      for vf in "${web_install_dir}/conf/vhost"/*.conf; do
+        [ -f "${vf}" ] || continue
+        if grep -qE '^[[:space:]]*set_real_ip_from[[:space:]]+' "${vf}" 2>/dev/null; then
+          return 0
+        fi
+      done
+    fi
+  fi
   return 1
 }
 
@@ -196,7 +226,7 @@ QILNMP_realip_ensure_global_include() {
       print "  # QILNMP_REALIP_END"
       inserted=1
     }
-    /^[[:space:]]*include[[:space:]]+vhost\/\*\.conf;[[:space:]]*$/ && inserted==0 {
+    /^[[:space:]]*include[[:space:]]+([^[:space:]]*\/)?vhost\/\*\.conf;[[:space:]]*(#.*)?$/ && inserted==0 {
       print "  # QILNMP_REALIP_BEGIN"
       print "  include security/qilnmp-realip.conf;"
       print "  # QILNMP_REALIP_END"
@@ -209,9 +239,27 @@ QILNMP_realip_ensure_global_include() {
       }
     }
   ' "${main_conf}" > "${tmp_conf}" || {
-    rm -f "${tmp_conf}"
-    echo "${CFAILURE}【错误】无法在 ${main_conf} 中插入真实 IP 配置引用。${CEND}"
-    return 1
+    awk '
+      BEGIN { inserted=0 }
+      /^[[:space:]]*http[[:space:]]*\{/ && inserted==0 {
+        print $0
+        print "  # QILNMP_REALIP_BEGIN"
+        print "  include security/qilnmp-realip.conf;"
+        print "  # QILNMP_REALIP_END"
+        inserted=1
+        next
+      }
+      { print }
+      END {
+        if (inserted==0) {
+          exit 1
+        }
+      }
+    ' "${main_conf}" > "${tmp_conf}" || {
+      rm -f "${tmp_conf}"
+      echo "${CFAILURE}【错误】无法在 ${main_conf} 中插入真实 IP 配置引用。${CEND}"
+      return 1
+    }
   }
   cat "${tmp_conf}" > "${main_conf}"
   rm -f "${tmp_conf}"
@@ -223,7 +271,7 @@ QILNMP_realip_remove_global_include() {
 
   main_conf=$(QILNMP_realip_main_conf)
   [ -f "${main_conf}" ] || return 0
-  if grep -q 'QILNMP_REALIP_BEGIN' "${main_conf}"; then
+  if grep -q 'QILNMP_REALIP_BEGIN' "${main_conf}" && grep -q 'QILNMP_REALIP_END' "${main_conf}"; then
     tmp_conf=$(mktemp /tmp/qilnmp-realip-main.XXXXXX)
     sed '/QILNMP_REALIP_BEGIN/,/QILNMP_REALIP_END/d' "${main_conf}" > "${tmp_conf}"
     cat "${tmp_conf}" > "${main_conf}"
@@ -240,12 +288,101 @@ QILNMP_realip_ensure_site_include() {
     echo "${CFAILURE}【错误】未找到站点配置文件: ${vhost_conf}${CEND}"
     return 1
   }
+
+  # Avoid duplicate real_ip_header crash if vhost already defines real_ip_header manually outside QILNMP_REALIP_BEGIN..END
+  if grep -qE '^[[:space:]]*real_ip_header[[:space:]]+' "${vhost_conf}" 2>/dev/null; then
+    echo "${CFAILURE}【错误】站点 [${domain}] 已存在手写 real_ip_header 指令，请先清理手写配置后再使用脚本托管，避免重复指令报错。${CEND}" >&2
+    return 1
+  fi
+
   grep -q 'QILNMP_REALIP_BEGIN' "${vhost_conf}" && return 0
+
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${vhost_conf}" "${domain}" << 'PYEOF'
+import re, sys
+
+fp, dom = sys.argv[1], sys.argv[2]
+with open(fp, "r", encoding="utf-8", errors="replace") as f:
+    raw = f.read()
+
+out = []
+brace_depth = 0
+in_server = False
+server_depth = -1
+server_buf = []
+injected_count = 0
+
+def inject_block(block_lines):
+    global injected_count
+    if any("QILNMP_REALIP_BEGIN" in ln for ln in block_lines):
+        return block_lines
+    first = block_lines[0]
+    indent = re.match(r'^(\s*)', first).group(1)
+    realip_block = [
+        f"{indent}  # QILNMP_REALIP_BEGIN\n",
+        f"{indent}  include security/realip/{dom}.conf;\n",
+        f"{indent}  # QILNMP_REALIP_END\n",
+    ]
+    injected_count += 1
+    if len(block_lines) == 1:
+        m = re.match(r'^(.*?\bserver\s*\{)([ \t]*)(.*)$', first, re.S)
+        if m:
+            return [
+                f"{m.group(1)}\n",
+                *realip_block,
+                f"{indent}  {m.group(3).rstrip(chr(13) + chr(10)).lstrip()}\n",
+            ]
+    return [first, *realip_block, *block_lines[1:]]
+
+for line in raw.splitlines(keepends=True):
+    stripped = re.sub(r'#.*$', '', line).strip()
+    if not in_server and re.search(r'(?:^|\s)server\s*\{', stripped):
+        opens = stripped.count('{')
+        closes = stripped.count('}')
+        next_depth = brace_depth + opens - closes
+        if next_depth <= brace_depth:
+            out.extend(inject_block([line]))
+            brace_depth = next_depth
+        else:
+            in_server = True
+            server_depth = next_depth
+            brace_depth = next_depth
+            server_buf = [line]
+        continue
+    opens = stripped.count('{')
+    closes = stripped.count('}')
+    next_depth = brace_depth + opens - closes
+    if in_server:
+        server_buf.append(line)
+        if next_depth < server_depth:
+            out.extend(inject_block(server_buf))
+            server_buf = []
+            in_server = False
+            server_depth = -1
+    else:
+        out.append(line)
+    brace_depth = next_depth
+
+if server_buf:
+    out.extend(server_buf)
+
+if injected_count == 0:
+    sys.exit(2)
+
+updated = "".join(out)
+if updated != raw:
+    with open(fp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(updated)
+PYEOF
+    if [ $? -eq 0 ]; then
+      return 0
+    fi
+  fi
 
   tmp_conf=$(mktemp /tmp/qilnmp-realip-vhost.XXXXXX)
   awk -v dom="${domain}" '
     BEGIN { inserted=0 }
-    /^[[:space:]]*server_name[[:space:]]+/ && inserted==0 {
+    /^[[:space:]]*server_name[[:space:]]+/ {
       print $0
       print "  # QILNMP_REALIP_BEGIN"
       print "  include security/realip/" dom ".conf;"
@@ -259,7 +396,7 @@ QILNMP_realip_ensure_site_include() {
   if ! grep -q 'QILNMP_REALIP_BEGIN' "${tmp_conf}"; then
     awk -v dom="${domain}" '
       BEGIN { inserted=0 }
-      /^[[:space:]]*server[[:space:]]*[{]/ && inserted==0 {
+      /^[[:space:]]*server[[:space:]]*[{]/ {
         print $0
         print "  # QILNMP_REALIP_BEGIN"
         print "  include security/realip/" dom ".conf;"
@@ -287,7 +424,7 @@ QILNMP_realip_remove_site_include() {
   local tmp_conf
 
   [ -f "${vhost_conf}" ] || return 0
-  if grep -q 'QILNMP_REALIP_BEGIN' "${vhost_conf}"; then
+  if grep -q 'QILNMP_REALIP_BEGIN' "${vhost_conf}" && grep -q 'QILNMP_REALIP_END' "${vhost_conf}"; then
     tmp_conf=$(mktemp /tmp/qilnmp-realip-vhost.XXXXXX)
     sed '/QILNMP_REALIP_BEGIN/,/QILNMP_REALIP_END/d' "${vhost_conf}" > "${tmp_conf}"
     cat "${tmp_conf}" > "${vhost_conf}"
@@ -993,36 +1130,73 @@ for ln in os.environ.get("CDN_ACTIVE_PAIRS", "").splitlines():
 def var_id(dom):
     return "qilnmp_cdn_ok_" + hashlib.md5(dom.encode("utf-8")).hexdigest()[:10]
 
+def normalize_server_cdn_block(block_lines, dom):
+    cleaned = []
+    skip_cdn = False
+    for bl in block_lines:
+        if "QILNMP_CDN_ORIGIN_BEGIN" in bl:
+            skip_cdn = True
+            continue
+        if skip_cdn:
+            if "QILNMP_CDN_ORIGIN_END" in bl:
+                skip_cdn = False
+            continue
+        cleaned.append(bl)
+    if not cleaned:
+        return cleaned
+    first = cleaned[0]
+    indent = re.match(r'^(\s*)', first).group(1)
+    cdn_block = [
+        f"{indent}  # QILNMP_CDN_ORIGIN_BEGIN\n",
+        f"{indent}  include security/cdn-origin/{dom}.conf;\n",
+        f"{indent}  # QILNMP_CDN_ORIGIN_END\n",
+    ]
+    if len(cleaned) == 1:
+        m = re.match(r'^(.*?\bserver\s*\{)([ \t]*)(.*)$', first, re.S)
+        if m:
+            return [
+                f"{m.group(1)}\n",
+                *cdn_block,
+                f"{indent}  {m.group(3).rstrip(chr(13) + chr(10)).lstrip()}\n",
+            ]
+    return [first, *cdn_block, *cleaned[1:]]
+
 def inject_server_cdn_include(raw_text, dom):
     out = []
     brace_depth = 0
     in_server = False
     server_depth = -1
-    has_block = False
+    server_buf = []
     for line in raw_text.splitlines(keepends=True):
         stripped = re.sub(r'#.*$', '', line).strip()
-        if 'QILNMP_CDN_ORIGIN_BEGIN' in line and in_server:
-            has_block = True
         if not in_server and re.search(r'(?:^|\s)server\s*\{', stripped):
-            in_server = True
-            server_depth = brace_depth + stripped.count('{') - stripped.count('}')
-            has_block = False
-            brace_depth += line.count('{') - line.count('}')
-            if in_server and brace_depth < server_depth:
-                in_server = False
-            out.append(line)
+            opens = stripped.count('{')
+            closes = stripped.count('}')
+            next_depth = brace_depth + opens - closes
+            if next_depth <= brace_depth:
+                out.extend(normalize_server_cdn_block([line], dom))
+                brace_depth = next_depth
+            else:
+                in_server = True
+                server_depth = next_depth
+                brace_depth = next_depth
+                server_buf = [line]
             continue
-        next_depth = brace_depth + stripped.count('{') - stripped.count('}')
-        if in_server and next_depth < server_depth:
-            if not has_block:
-                indent = re.match(r'^(\s*)', line).group(1)
-                out.append(f"{indent}  # QILNMP_CDN_ORIGIN_BEGIN\n")
-                out.append(f"{indent}  include security/cdn-origin/{dom}.conf;\n")
-                out.append(f"{indent}  # QILNMP_CDN_ORIGIN_END\n")
-            in_server = False
-            has_block = False
+        opens = stripped.count('{')
+        closes = stripped.count('}')
+        next_depth = brace_depth + opens - closes
+        if in_server:
+            server_buf.append(line)
+            if next_depth < server_depth:
+                out.extend(normalize_server_cdn_block(server_buf, dom))
+                server_buf = []
+                in_server = False
+                server_depth = -1
+        else:
+            out.append(line)
         brace_depth = next_depth
-        out.append(line)
+    if server_buf:
+        out.extend(server_buf)
     return "".join(out)
 
 # Write http geo mappings
@@ -1048,9 +1222,9 @@ with open(main_conf, "r", encoding="utf-8", errors="replace") as f:
     main_orig = f.read()
 main_new = main_orig
 if dom_cidrs and "QILNMP_CDN_ORIGIN_HTTP_BEGIN" not in main_new:
-    if re.search(r'^\s*include\s+vhost/\*\.conf;\s*$', main_new, re.M):
+    if re.search(r'^\s*include\s+(?:[^\s]*/)?vhost/\*\.conf;\s*(?:#.*)?$', main_new, re.M):
         main_new = re.sub(
-            r'^(\s*)(include\s+vhost/\*\.conf;\s*)$',
+            r'^(\s*)(include\s+(?:[^\s]*/)?vhost/\*\.conf;\s*(?:#.*)?)$',
             r'\1# QILNMP_CDN_ORIGIN_HTTP_BEGIN\n\1include security/qilnmp-cdn-origin-http.conf;\n\1# QILNMP_CDN_ORIGIN_HTTP_END\n\1\2',
             main_new,
             count=1,
@@ -1082,15 +1256,14 @@ for vpath in sorted(glob.glob(os.path.join(vhost_dir, "*.conf"))):
             f.write(
                 "# Managed by QILNMP realip_security.sh (CDN-only origin lock)\n"
                 f"set $qilnmp_cdn_pass \"${vname}\";\n"
-                "if ($uri ~* \"^/\\\\.well-known/\") {\n"
+                "if ($uri ~* \"^/\\.well-known/\") {\n"
                 "  set $qilnmp_cdn_pass \"1\";\n"
                 "}\n"
                 "if ($qilnmp_cdn_pass = 0) {\n"
                 "  return 403;\n"
                 "}\n"
             )
-        if "QILNMP_CDN_ORIGIN_BEGIN" not in v_new:
-            v_new = inject_server_cdn_include(v_new, dom)
+        v_new = inject_server_cdn_include(v_new, dom)
     else:
         if "QILNMP_CDN_ORIGIN_BEGIN" in v_new:
             v_new = re.sub(r'[ \t]*# QILNMP_CDN_ORIGIN_BEGIN\n.*?# QILNMP_CDN_ORIGIN_END\n?', '', v_new, flags=re.S)

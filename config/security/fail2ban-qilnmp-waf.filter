@@ -1,3 +1,3 @@
 [Definition]
-failregex = ^<HOST> - \[[^\]]+\] "[^"]*" 403 .* waf_rule="(?:probe|scanner|method|injection|empty_ua|custom_ua|referer|xmlrpc|wp_enum)" waf_mode="block"
+failregex = ^<HOST> - \[[^\]]*\] "[^"]*" 403 .* waf_rule="(?:probe|scanner|method|injection|empty_ua|custom_ua|referer|xmlrpc|wp_enum)" waf_mode="block"
 ignoreregex =

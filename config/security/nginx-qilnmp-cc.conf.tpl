@@ -1,5 +1,4 @@
 # Managed by QILNMP security.sh. Changes may be overwritten.
-include security/qilnmp-ban-ips.conf;
 limit_req_zone $binary_remote_addr zone=qilnmp_cc:20m rate=@RATE@;
 limit_conn_zone $binary_remote_addr zone=qilnmp_conn:20m;
 limit_req_status 429;

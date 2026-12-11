@@ -1,4 +1,4 @@
 [Definition]
 failregex = ^<HOST> - .*"[^"]*" 429 (?:[0-9]+|-)
-# 忽略主流搜索引擎与正规 AI 爬虫 UA（仅限速 429，不进 Fail2ban 拉黑；锚定行尾 UA 字段防 URL/Referer 绕过）
-ignoreregex = "[^"]*(?:Googlebot|Google-InspectionTool|Google-Extended|GoogleOther|bingbot|Bingbot|BingPreview|msnbot|Baiduspider|360Spider|HaosouSpider|Sogou [A-Za-z]+ [Ss]pider|YisouSpider|Bytespider|Doubaobot|GPTBot|OAI-SearchBot|ChatGPT-User|ClaudeBot|Claude-SearchBot|Claude-User|anthropic-ai|QwenBot|TongyiBot|AliyunBot|DeepSeekBot)[^"]*"\s*$
+# 忽略主流搜索引擎与指定正规 AI 爬虫 UA（仅限速 429，不进 Fail2ban 拉黑；精准锚定 UA 字段并兼容 combined 与 combined_realip 尾部附加字段）
+ignoreregex = ^[^"]*"[A-Z]+ [^"]*" \d{3} (?:\d+|-) "[^"]*" "[^"]*(?:Baiduspider|Sogou [A-Za-z ]*[Ss]pider|360Spider|Hao[Ss]ouSpider|Bytespider|Doubaobot|YisouSpider|YandexBot|YandexImages|YandexVideo|YandexMedia|YandexNews|YandexBlogs|Googlebot|GoogleOther|Google-InspectionTool|AdsBot-Google|Mediapartners-Google|FeedFetcher-Google|Google-Read-Aloud|Google-Safety|Google-CloudVertexBot|Google-Agent|GoogleAgent|Google-NotebookLM|Google-Extended|Slurp|Yahoo! Slurp|YahooSeeker|Yahoo-MMCrawler|[Bb]ingbot|BingPreview|msnbot|AdIdxBot|Qwen[Bb]ot|Qwen-User|Qwen-Search|TongyiBot|AliyunBot|Hunyuan|TencentBot|[Dd]eep[Ss]eek|GPTBot|OAI-SearchBot|ChatGPT-User|OAI-AdsBot)[^"]*"(?:\s+"[^"]*")*\s*$

@@ -67,10 +67,22 @@ QILNMP_audit_run_json() {
     fi
   fi
 
+  local stealth_active="0" sshd_f2b_active="0"
+  if type QILNMP_hardening_stealth_is_active >/dev/null 2>&1 && QILNMP_hardening_stealth_is_active; then
+    stealth_active="1"
+  fi
+  if type QILNMP_hardening_sshd_is_active >/dev/null 2>&1 && QILNMP_hardening_sshd_is_active; then
+    sshd_f2b_active="1"
+  elif command -v fail2ban-client >/dev/null 2>&1 && fail2ban-client status sshd >/dev/null 2>&1; then
+    sshd_f2b_active="1"
+  fi
+
   A_WEB_DIR="${web_install_dir:-/usr/local/nginx}" \
   A_PHP_DIR="${php_install_dir:-/usr/local/php}" \
   A_CC_STATUS="${cc_status}" \
   A_F2B_SVC="${f2b_svc}" \
+  A_STEALTH_ACTIVE="${stealth_active}" \
+  A_SSHD_F2B_ACTIVE="${sshd_f2b_active}" \
   A_WAF_ENABLED="${waf_enabled}" \
   A_WAF_MODE="${waf_mode}" \
   A_WAF_PROBES="${waf_probes}" \
@@ -241,6 +253,46 @@ if os.environ.get("A_PANEL_RUNNING") == "1":
     else:
         add_item("panel-exposure", "Nginx 与基础防御", "Web 安全面板", "pass", "Web 安全面板暴露面受控", f"监听方式: {pbind}（已设限时倒计时或仅本机监听）")
 
+# 2b. Nginx Stealth (444 / ssl_reject_handshake) & SSH Security Baseline
+if os.environ.get("A_STEALTH_ACTIVE") == "1":
+    add_item("ngx-stealth", "Nginx 与基础防御", "IP 直连隐身", "pass", "已开启 Nginx 防 IP 直连与未知域名拒绝 (444)", "未匹配域名的 80 请求静默断开，443 拒绝 TLS 握手不泄露站点证书")
+else:
+    add_item("ngx-stealth", "Nginx 与基础防御", "IP 直连隐身", "warn", "未开启 Nginx 防 IP 直连隐身", "公网扫描器直接访问服务器 IP 的 80/443 端口时可能命中默认页或获取首站证书域名", "可在【安全总览】一键开启或运行 ./security.sh --stealth on")
+
+ssh_cfg_path = os.environ.get("A_SSH_CFG", "/etc/ssh/sshd_config")
+ssh_f2b = os.environ.get("A_SSHD_F2B_ACTIVE") == "1"
+ssh_port = "22"
+ssh_pass_auth = "yes"
+ssh_root_login = ""
+if ssh_cfg_path and os.path.isfile(ssh_cfg_path):
+    cfg_files = [ssh_cfg_path]
+    if ssh_cfg_path == "/etc/ssh/sshd_config" and os.path.isdir("/etc/ssh/sshd_config.d"):
+        cfg_files.extend(sorted(glob.glob("/etc/ssh/sshd_config.d/*.conf")))
+    for cf in cfg_files:
+        try:
+            stxt = open(cf, "r", encoding="utf-8", errors="replace").read()
+        except OSError:
+            continue
+        m_p = re.search(r"^[ \t]*Port[ \t]+(\d+)", stxt, re.M | re.I)
+        if m_p:
+            ssh_port = m_p.group(1)
+        m_pa = re.search(r"^[ \t]*PasswordAuthentication[ \t]+(\S+)", stxt, re.M | re.I)
+        if m_pa:
+            ssh_pass_auth = m_pa.group(1).lower()
+        m_rl = re.search(r"^[ \t]*PermitRootLogin[ \t]+(\S+)", stxt, re.M | re.I)
+        if m_rl:
+            ssh_root_login = m_rl.group(1).lower()
+
+if ssh_f2b:
+    add_item("ssh-f2b", "系统 SSH 安全", f"SSH (端口 {ssh_port})", "pass", "SSH Fail2ban 防爆破运行中", "连续输错 SSH 密码将自动触发 Fail2ban 封禁")
+elif ssh_pass_auth != "no":
+    add_item("ssh-f2b", "系统 SSH 安全", f"SSH (端口 {ssh_port})", "high", "SSH 允许密码登录且未开启 Fail2ban 防爆破", "公网服务器若未保护 sshd，极易遭自动化 SSH 字典爆破", "可在【安全总览】一键开启 SSH Fail2ban 防爆破，或改用密钥登录")
+else:
+    add_item("ssh-f2b", "系统 SSH 安全", f"SSH (端口 {ssh_port})", "pass", "SSH 已禁用密码登录 (仅公钥)", "PasswordAuthentication=no，抗暴力破解能力强")
+
+if ssh_root_login == "yes" and ssh_pass_auth != "no":
+    add_item("ssh-root-pw", "系统 SSH 安全", f"SSH (端口 {ssh_port})", "warn", "SSH 允许 Root 账号直接使用密码登录", "建议将 PermitRootLogin 设为 prohibit-password（仅限密钥）以降低爆破风险", "确认已配置 SSH 公钥并能正常登录后，再调整 /etc/ssh/sshd_config")
+
 # 3. Per-Site Security Coverage
 access_off_set = {x.strip() for x in os.environ.get("A_ACCESS_OFF", "").split(",") if x.strip()}
 site_rows = [r for r in os.environ.get("A_SITE_ROWS", "").splitlines() if r.strip()]
@@ -293,11 +345,55 @@ for row in site_rows:
         if not has_ob:
             add_item(f"site-openbasedir-{dom}", "站点防护", dom, "warn", "未检测到 open_basedir 跨目录隔离", "一旦站点存在文件包含/读取漏洞，PHP 脚本可能跨站读取同机其他站点目录", "建议在该站点根目录 .user.ini 或 Nginx fastcgi_param 配置 open_basedir")
 
+        # Webroot top-level leftover backup archives & diagnostic probes check (non-recursive)
+        archive_exts = (".zip", ".tar.gz", ".tgz", ".tar.bz2", ".rar", ".7z", ".sql", ".sql.gz", ".bak")
+        probe_names = {"phpinfo.php", "info.php", "pi.php", "tz.php", "probe.php", "p.php", "adminer.php", "phpmyadmin.php"}
+        leftover_archives = []
+        leftover_probes = []
+        try:
+            with os.scandir(webroot) as it:
+                for entry in it:
+                    if not entry.is_file(follow_symlinks=False):
+                        continue
+                    nl = entry.name.lower()
+                    if nl.endswith(archive_exts):
+                        leftover_archives.append(entry.name)
+                    elif nl in probe_names:
+                        leftover_probes.append(entry.name)
+        except OSError:
+            pass
+        if leftover_archives:
+            add_item(
+                f"site-leftover-arch-{dom}",
+                "站点防护",
+                dom,
+                "high",
+                f"网站根目录疑似遗留 {len(leftover_archives)} 个备份/数据库文件",
+                f"发现根目录一级文件：{', '.join(sorted(leftover_archives)[:6])}，一旦被扫描字典猜中可能直接整站下载泄露",
+                f"请及时登录服务器将 {webroot} 下的压缩包/SQL 文件移出网站目录或删除",
+            )
+        if leftover_probes:
+            add_item(
+                f"site-leftover-probe-{dom}",
+                "站点防护",
+                dom,
+                "warn",
+                "网站根目录存在探针或临时数据库脚本",
+                f"发现一级文件：{', '.join(sorted(leftover_probes)[:6])}，可能泄露 PHP 环境信息或暴露数据库登录入口",
+                f"确认不再调试后请删除 {webroot} 下的对应探针脚本",
+            )
+
     if dom in access_off_set:
         add_item(f"site-log-{dom}", "站点防护", dom, "warn", "站点配置了 access_log off;", "关闭访问日志后，该站点请求不会进入 Fail2ban 防 CC 与自定义路径统计", f"检查 {vconf} 是否误配置了 server 级 access_log off;")
 
-    # .git/.env protection check
-    has_hidden_deny = bool(re.search(r"\\\.git|\\\.env", vtxt))
+    # .git/.env protection check (also recognizes wildcard dotfile blocks like: location ~ /\.(?!well-known).* { deny all; })
+    has_hidden_deny = bool(re.search(r"\\\.git|\\\.env", vtxt)) or bool(
+        re.search(
+            r"location\s+~\*?\s+[\"']?(?:\^?/|\((?:\?:)?\^\|/\))\\\.(?:\(\?!well-known|\[\^|\.\*|\(|$|\s)[^\n]*\{[^}]{0,200}?(?:deny\s+all|return\s+(?:403|404|444))",
+            vtxt,
+            re.IGNORECASE,
+        )
+    )
     has_waf_for_site = waf_enabled and waf_mode == "block" and (dom.lower() not in waf_exempt)
     if has_waf_for_site or has_hidden_deny:
         add_item(f"site-leak-{dom}", "站点防护", dom, "pass", "敏感文件 (.git / .env) 访问已受拦截保护", "由轻量 WAF 拦截或站点 vhost 规则阻断")

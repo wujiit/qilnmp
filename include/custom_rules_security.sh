@@ -102,6 +102,76 @@ QILNMP_custom_rule_validate_paths() {
   echo "${validated}"
 }
 
+QILNMP_custom_rule_validate_referer_mode() {
+  local raw="${1,,}"
+  case "${raw}" in
+    ""|"any") echo "any" ;;
+    "empty"|"match"|"exclude") echo "${raw}" ;;
+    *)
+      echo "${CFAILURE}Error: referer mode must be any, empty, match, or exclude.${CEND}" >&2
+      return 1
+      ;;
+  esac
+}
+
+QILNMP_custom_rule_validate_patterns() {
+  local raw="$1"
+  local label="${2:-pattern}"
+  local list=()
+  local line token
+
+  while IFS= read -r line; do
+    token=$(printf '%s' "${line}" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')
+    [ -z "${token}" ] && continue
+    if [ "${#token}" -lt 2 ] || [ "${#token}" -gt 80 ]; then
+      echo "${CFAILURE}Error: ${label} token length must be 2-80 chars: ${token}${CEND}" >&2
+      return 1
+    fi
+    if [[ ! "${token}" =~ ^[A-Za-z0-9_.:/+\ -]+$ ]]; then
+      echo "${CFAILURE}Error: ${label} contains unsupported characters: ${token}${CEND}" >&2
+      return 1
+    fi
+    list+=("${token}")
+    if [ ${#list[@]} -gt 30 ]; then
+      echo "${CFAILURE}Error: too many ${label} entries (max 30).${CEND}" >&2
+      return 1
+    fi
+  done < <(printf '%s\n' "${raw}" | tr ',\r\n' '\n\n\n')
+
+  if [ ${#list[@]} -eq 0 ]; then
+    echo ""
+    return 0
+  fi
+  printf '%s\n' "${list[@]}" | awk '!seen[$0]++' | paste -sd ',' -
+}
+
+QILNMP_custom_rule_escape_regex_alt() {
+  local csv="$1"
+  local parts=()
+  local item esc
+  local old_ifs="${IFS}"
+  IFS=','
+  for item in ${csv}; do
+    [ -z "${item}" ] && continue
+    esc="${item//./\\.}"
+    esc="${esc//+/\\+}"
+    parts+=("${esc}")
+  done
+  IFS="${old_ifs}"
+  (IFS='|'; echo "${parts[*]}")
+}
+
+QILNMP_custom_rule_validate_exclude_paths() {
+  local raw="$1"
+  local trimmed
+  trimmed=$(printf '%s' "${raw}" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+  if [ -z "${trimmed}" ]; then
+    echo ""
+    return 0
+  fi
+  QILNMP_security_validate_sensitive_paths "${trimmed}" || return 1
+}
+
 QILNMP_custom_rule_render_fail2ban() {
   local rule_id="$1"
   local rule_conf
@@ -111,6 +181,7 @@ QILNMP_custom_rule_render_fail2ban() {
   local RULE_ID="" RULE_NAME="" RULE_ENABLED="1" RULE_LOGPATH="" RULE_PATHS=""
   local RULE_METHOD="ALL" RULE_STATUS="ANY" RULE_FINDTIME="60" RULE_MAXRETRY="5"
   local RULE_BANTIME="3600" RULE_IGNORE_BOTS="1" RULE_BAN_MODE="auto"
+  local RULE_REFERER_MODE="any" RULE_REFERER_PATTERNS="" RULE_UA_PATTERNS="" RULE_EXCLUDE_PATHS=""
   . "${rule_conf}"
 
   local filter_file jail_file jail_name
@@ -127,9 +198,14 @@ QILNMP_custom_rule_render_fail2ban() {
     status_rx="(?:${RULE_STATUS//,/|})"
   fi
 
-  local failregex_line=""
+  local ref_mode="${RULE_REFERER_MODE:-any}"
+  local ref_pats="${RULE_REFERER_PATTERNS:-}"
+  local ua_pats="${RULE_UA_PATTERNS:-}"
+  local excl_paths="${RULE_EXCLUDE_PATHS:-}"
+
+  local req_part=""
   if [ -z "${RULE_PATHS}" ] || [ "${RULE_PATHS}" == "*" ]; then
-    failregex_line="^<HOST> - .*\"${method_rx} [^\"]*\" ${status_rx} (?:[0-9]+|-)"
+    req_part="${method_rx} [^\"]*"
   else
     local path_parts=()
     local item escaped
@@ -138,7 +214,9 @@ QILNMP_custom_rule_render_fail2ban() {
     for item in ${RULE_PATHS}; do
       [ -z "${item}" ] && continue
       escaped="${item//./\\.}"
-      if [[ "${item}" == */ ]]; then
+      if [ "${item}" == "/" ]; then
+        path_parts+=("/(?=[ ?\"])")
+      elif [[ "${item}" == */ ]]; then
         path_parts+=("${escaped}")
       else
         path_parts+=("${escaped}(?=[/? \"])")
@@ -147,17 +225,85 @@ QILNMP_custom_rule_render_fail2ban() {
     IFS="${old_ifs}"
     local path_rx
     path_rx=$(IFS='|'; echo "${path_parts[*]}")
-    failregex_line="^<HOST> - .*\"${method_rx} (?:${path_rx})[^\"]*\" ${status_rx} (?:[0-9]+|-)"
+    req_part="${method_rx} (?:${path_rx})[^\"]*"
   fi
 
-  local ignore_rx=""
+  local ref_field='[^"]*'
+  local ref_ignore_rx=""
+  case "${ref_mode}" in
+    empty)
+      ref_field='-'
+      ;;
+    match)
+      if [ -n "${ref_pats}" ]; then
+        local ref_alt
+        ref_alt=$(QILNMP_custom_rule_escape_regex_alt "${ref_pats}")
+        [ -n "${ref_alt}" ] && ref_field="[^\"]*(?:${ref_alt})[^\"]*"
+      fi
+      ;;
+    exclude)
+      if [ -n "${ref_pats}" ]; then
+        local ref_ex_alt
+        ref_ex_alt=$(QILNMP_custom_rule_escape_regex_alt "${ref_pats}")
+        [ -n "${ref_ex_alt}" ] && ref_ignore_rx="^[^\"]*\"[A-Z]+ [^\"]*\" [0-9]{3} (?:[0-9]+|-) \"[^\"]*(?:${ref_ex_alt})[^\"]*\""
+      fi
+      ;;
+  esac
+
+  local ua_field='[^"]*'
+  if [ -n "${ua_pats}" ]; then
+    local ua_alt
+    ua_alt=$(QILNMP_custom_rule_escape_regex_alt "${ua_pats}")
+    [ -n "${ua_alt}" ] && ua_field="[^\"]*(?:${ua_alt})[^\"]*"
+  fi
+
+  local failregex_line=""
+  if [ "${ref_mode}" == "any" ] && [ -z "${ua_pats}" ]; then
+    failregex_line="^<HOST> - .*\"${req_part}\" ${status_rx} (?:[0-9]+|-)"
+  else
+    failregex_line="^<HOST> - \\S+ \\[[^\\]]*\\] \"${req_part}\" ${status_rx} (?:[0-9]+|-) \"${ref_field}\" \"${ua_field}\""
+  fi
+
+  local ignore_parts=()
   if [ "${RULE_IGNORE_BOTS}" == "1" ]; then
     local cc_filter_tpl="${oneinstack_dir}/config/security/fail2ban-qilnmp-nginx-cc.filter"
     if [ -f "${cc_filter_tpl}" ]; then
-      ignore_rx=$(grep '^ignoreregex' "${cc_filter_tpl}" | head -n 1)
+      local bot_ig
+      bot_ig=$(grep '^ignoreregex' "${cc_filter_tpl}" | head -n 1 | sed 's/^ignoreregex[[:space:]]*=[[:space:]]*//')
+      [ -n "${bot_ig}" ] && ignore_parts+=("${bot_ig}")
     fi
   fi
-  [ -z "${ignore_rx}" ] && ignore_rx="ignoreregex ="
+  if [ -n "${excl_paths}" ]; then
+    local ex_parts=()
+    local ex_item ex_esc
+    local old_ifs2="${IFS}"
+    IFS=','
+    for ex_item in ${excl_paths}; do
+      [ -z "${ex_item}" ] && continue
+      ex_esc="${ex_item//./\\.}"
+      if [ "${ex_item}" == "/" ]; then
+        ex_parts+=("/(?=[ ?\"])")
+      elif [[ "${ex_item}" == */ ]]; then
+        ex_parts+=("${ex_esc}")
+      else
+        ex_parts+=("${ex_esc}(?=[/? \"])")
+      fi
+    done
+    IFS="${old_ifs2}"
+    if [ ${#ex_parts[@]} -gt 0 ]; then
+      local ex_joined
+      ex_joined=$(IFS='|'; echo "${ex_parts[*]}")
+      ignore_parts+=("^[^\"]*\"[A-Z]+ (?:${ex_joined})[^\"]*\"")
+    fi
+  fi
+  [ -n "${ref_ignore_rx}" ] && ignore_parts+=("${ref_ignore_rx}")
+
+  local ignore_rx="ignoreregex ="
+  if [ ${#ignore_parts[@]} -gt 0 ]; then
+    local joined_ig
+    joined_ig=$(IFS='|'; echo "${ignore_parts[*]}")
+    ignore_rx="ignoreregex = ${joined_ig}"
+  fi
 
   local mode="disabled"
   local enabled_flag="false"
@@ -260,6 +406,10 @@ QILNMP_custom_rule_save() {
   local bantime="${10:-3600}"
   local ignore_bots="${11:-1}"
   local ban_mode="${12:-auto}"
+  local referer_mode="${13:-any}"
+  local referer_patterns="${14:-}"
+  local ua_patterns="${15:-}"
+  local exclude_paths="${16:-}"
 
   QILNMP_custom_rule_is_valid_id "${rule_id}" || {
     echo "${CFAILURE}Error: invalid rule ID '${rule_id}' (2-31 lowercase letters/digits/-/_).${CEND}" >&2
@@ -279,6 +429,16 @@ QILNMP_custom_rule_save() {
     auto|firewall|nginx|both) ;;
     *) ban_mode="auto" ;;
   esac
+  referer_mode=$(QILNMP_custom_rule_validate_referer_mode "${referer_mode}") || return 1
+  referer_patterns=$(QILNMP_custom_rule_validate_patterns "${referer_patterns}" "referer") || return 1
+  ua_patterns=$(QILNMP_custom_rule_validate_patterns "${ua_patterns}" "ua") || return 1
+  exclude_paths=$(QILNMP_custom_rule_validate_exclude_paths "${exclude_paths}") || return 1
+  if [ "${referer_mode}" == "match" ] || [ "${referer_mode}" == "exclude" ]; then
+    [ -n "${referer_patterns}" ] || {
+      echo "${CFAILURE}Error: referer patterns required when referer mode is ${referer_mode}.${CEND}" >&2
+      return 1
+    }
+  fi
 
   mkdir -p "${QILNMP_CUSTOM_RULES_DIR}"
   local rule_conf bak_conf
@@ -299,6 +459,10 @@ RULE_MAXRETRY='${maxretry}'
 RULE_BANTIME='${bantime}'
 RULE_IGNORE_BOTS='${ignore_bots}'
 RULE_BAN_MODE='${ban_mode}'
+RULE_REFERER_MODE='${referer_mode}'
+RULE_REFERER_PATTERNS='${referer_patterns}'
+RULE_UA_PATTERNS='${ua_patterns}'
+RULE_EXCLUDE_PATHS='${exclude_paths}'
 EOF
   chmod 600 "${rule_conf}" 2>/dev/null || true
 
@@ -367,6 +531,7 @@ QILNMP_custom_rules_list_lines() {
     local RULE_ID="" RULE_NAME="" RULE_ENABLED="1" RULE_LOGPATH="" RULE_PATHS=""
     local RULE_METHOD="ALL" RULE_STATUS="ANY" RULE_FINDTIME="60" RULE_MAXRETRY="5"
     local RULE_BANTIME="3600" RULE_IGNORE_BOTS="1" RULE_BAN_MODE="auto"
+    local RULE_REFERER_MODE="any" RULE_REFERER_PATTERNS="" RULE_UA_PATTERNS="" RULE_EXCLUDE_PATHS=""
     . "${rf}"
     [ -n "${RULE_ID}" ] || continue
     local jail_name ban_cnt=0
@@ -374,10 +539,11 @@ QILNMP_custom_rules_list_lines() {
     if [ "${RULE_ENABLED}" == "1" ]; then
       ban_cnt=$(QILNMP_security_fail2ban_banned_ips "${jail_name}" | wc -l | tr -d ' ')
     fi
-    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
       "${RULE_ID}" "${RULE_NAME}" "${RULE_ENABLED}" "${RULE_LOGPATH}" "${RULE_PATHS}" \
       "${RULE_METHOD}" "${RULE_STATUS}" "${RULE_FINDTIME}" "${RULE_MAXRETRY}" "${RULE_BANTIME}" \
-      "${RULE_IGNORE_BOTS}" "${RULE_BAN_MODE}" "${ban_cnt}"
+      "${RULE_IGNORE_BOTS}" "${RULE_BAN_MODE}" "${ban_cnt}" \
+      "${RULE_REFERER_MODE:-any}" "${RULE_REFERER_PATTERNS}" "${RULE_UA_PATTERNS}" "${RULE_EXCLUDE_PATHS}"
   done
 }
 
@@ -390,7 +556,7 @@ QILNMP_custom_rules_list_text() {
   fi
   printf "%-18s %-8s %-8s %-14s %-28s %s\n" "规则ID" "状态" "方法" "状态码" "监控路径" "封禁IP数"
   echo "--------------------------------------------------------------------------------"
-  while IFS=$'\t' read -r rid rname ren rlog rpaths rmethod rstatus rfind rmax rban ribots rbmode bcnt; do
+  while IFS=$'\t' read -r rid rname ren rlog rpaths rmethod rstatus rfind rmax rban ribots rbmode bcnt _rest; do
     local st_txt="已暂停"
     [ "${ren}" == "1" ] && st_txt="运行中"
     printf "%-18s %-8s %-8s %-14s %-28s %s\n" "${rid}" "${st_txt}" "${rmethod}" "${rstatus}" "${rpaths}" "${bcnt}"

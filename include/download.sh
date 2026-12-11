@@ -21,10 +21,20 @@ Check_download_file() {
       tar tzf "${file_name}" > /dev/null 2>&1
       ;;
     *.tar.bz2|*.tbz2)
-      tar tjf "${file_name}" > /dev/null 2>&1
+      if command -v bzip2 > /dev/null 2>&1; then
+        tar tjf "${file_name}" > /dev/null 2>&1
+      else
+        # Verify bzip2 magic ("BZh") when bzip2 is not yet installed.
+        [ "$(od -An -tx1 -N3 "${file_name}" 2>/dev/null | tr -d ' \n')" = "425a68" ]
+      fi
       ;;
     *.tar.xz|*.txz)
-      tar tJf "${file_name}" > /dev/null 2>&1
+      if command -v xz > /dev/null 2>&1; then
+        tar tJf "${file_name}" > /dev/null 2>&1
+      else
+        # Verify xz magic (FD 37 7A 58 5A 00) when xz-utils is not yet installed.
+        [ "$(od -An -tx1 -N6 "${file_name}" 2>/dev/null | tr -d ' \n')" = "fd377a585a00" ]
+      fi
       ;;
     *.zip)
       if command -v unzip > /dev/null 2>&1; then
@@ -439,11 +449,31 @@ Get_builtin_official_url() {
   return 1
 }
 
+Download_file_from_url() {
+  local dl_url=$1
+  local file_name=$2
+
+  [ -z "${dl_url}" ] || [ -z "${file_name}" ] && return 1
+
+  wget --limit-rate=100M --tries=3 --timeout=15 -c --no-check-certificate -O "${file_name}" "${dl_url}"
+  if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
+    [ -e "${file_name}" ] && rm -f "${file_name}"
+    if [ -e "/usr/local/curl/bin/curl" ]; then
+      echo "${CWARNING}wget failed, trying /usr/local/curl...${CEND}"
+      /usr/local/curl/bin/curl -f -L --insecure --connect-timeout 10 --retry 3 -o "${file_name}" "${dl_url}"
+    elif command -v curl >/dev/null 2>&1; then
+      echo "${CWARNING}wget failed, trying system curl...${CEND}"
+      curl -f -L --insecure --connect-timeout 10 --retry 3 -o "${file_name}" "${dl_url}"
+    fi
+  fi
+
+  [ -s "${file_name}" ] && Check_download_file "${file_name}"
+}
+
 Download_src() {
   local file_name=${src_url##*/}
   local try_dl_count=0
   local max_try=3
-  local dl_url=""
   local fallback_mirror_url=""
   local redirects_fallback_url=""
   local builtin_official_url=""
@@ -456,49 +486,21 @@ Download_src() {
     fi
 
     [ -e "${file_name}" ] && rm -f "${file_name}"
-    dl_url="${src_url}"
-    wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-    if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-      [ -e "${file_name}" ] && rm -f "${file_name}"
-      if [ -e "/usr/local/curl/bin/curl" ]; then
-        echo "${CWARNING}wget failed, trying /usr/local/curl...${CEND}"
-        /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-      elif command -v curl >/dev/null 2>&1; then
-        echo "${CWARNING}wget failed, trying system curl...${CEND}"
-        curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-      fi
-    fi
+    Download_file_from_url "${src_url}" "${file_name}"
+
     if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
       custom_url=$(Get_custom_src_url "${file_name}")
       if [ -n "${custom_url}" ] && [ "${custom_url}" != "${src_url}" ]; then
         echo "${CWARNING}Primary URL failed, trying custom URL from ${custom_src_urls_file:-${oneinstack_dir}/config/custom_src_urls.conf}: ${custom_url}${CEND}"
         [ -e "${file_name}" ] && rm -f "${file_name}"
-        dl_url="${custom_url}"
-        wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-        if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-          [ -e "${file_name}" ] && rm -f "${file_name}"
-          if [ -e "/usr/local/curl/bin/curl" ]; then
-            /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          elif command -v curl >/dev/null 2>&1; then
-            curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          fi
-        fi
+        Download_file_from_url "${custom_url}" "${file_name}"
       fi
     fi
     if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
       if [ -n "${src_url_backup}" ]; then
         echo "${CWARNING}Primary URL failed, trying backup url: ${src_url_backup}${CEND}"
         [ -e "${file_name}" ] && rm -f "${file_name}"
-        dl_url="${src_url_backup}"
-        wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-        if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-          [ -e "${file_name}" ] && rm -f "${file_name}"
-          if [ -e "/usr/local/curl/bin/curl" ]; then
-            /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          elif command -v curl >/dev/null 2>&1; then
-            curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          fi
-        fi
+        Download_file_from_url "${src_url_backup}" "${file_name}"
       fi
     fi
     if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
@@ -506,17 +508,7 @@ Download_src() {
         [ -z "${fallback_mirror_url}" ] && continue
         echo "${CWARNING}Primary URL failed, trying configured fallback mirror: ${fallback_mirror_url}${CEND}"
         [ -e "${file_name}" ] && rm -f "${file_name}"
-        dl_url="${fallback_mirror_url}"
-        wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-        if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-          [ -e "${file_name}" ] && rm -f "${file_name}"
-          if [ -e "/usr/local/curl/bin/curl" ]; then
-            /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          elif command -v curl >/dev/null 2>&1; then
-            curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          fi
-        fi
-        if [ -s "${file_name}" ] && Check_download_file "${file_name}"; then
+        if Download_file_from_url "${fallback_mirror_url}" "${file_name}"; then
           break
         fi
       done < <(Get_mirror_fallback_urls "${src_url}")
@@ -528,16 +520,7 @@ Download_src() {
         && [ "${redirects_fallback_url}" != "${src_url_backup}" ]; then
         echo "${CWARNING}Mirror URL failed, trying official URL from _redirects: ${redirects_fallback_url}${CEND}"
         [ -e "${file_name}" ] && rm -f "${file_name}"
-        dl_url="${redirects_fallback_url}"
-        wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-        if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-          [ -e "${file_name}" ] && rm -f "${file_name}"
-          if [ -e "/usr/local/curl/bin/curl" ]; then
-            /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          elif command -v curl >/dev/null 2>&1; then
-            curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          fi
-        fi
+        Download_file_from_url "${redirects_fallback_url}" "${file_name}"
       fi
     fi
     if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
@@ -548,16 +531,7 @@ Download_src() {
         && [ "${builtin_official_url}" != "${redirects_fallback_url}" ]; then
         echo "${CWARNING}Mirror URL failed, trying built-in official upstream URL: ${builtin_official_url}${CEND}"
         [ -e "${file_name}" ] && rm -f "${file_name}"
-        dl_url="${builtin_official_url}"
-        wget --limit-rate=100M --tries=6 -c --no-check-certificate -O "${file_name}" "${dl_url}"
-        if [ ! -s "${file_name}" ] || ! Check_download_file "${file_name}"; then
-          [ -e "${file_name}" ] && rm -f "${file_name}"
-          if [ -e "/usr/local/curl/bin/curl" ]; then
-            /usr/local/curl/bin/curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          elif command -v curl >/dev/null 2>&1; then
-            curl -L -C - --insecure --retry 6 -o "${file_name}" "${dl_url}"
-          fi
-        fi
+        Download_file_from_url "${builtin_official_url}" "${file_name}"
       fi
     fi
     sleep 1

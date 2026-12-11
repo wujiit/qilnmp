@@ -2,9 +2,11 @@
 """Lightweight HTTPS Web Panel server for QILNMP Security Center."""
 
 import argparse
+import datetime
 import hmac
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import ipaddress
 import json
 import mimetypes
 import os
@@ -28,8 +30,10 @@ from validators import (  # noqa: E402
     generate_entry_path,
     hash_pbkdf2_password,
     parse_shell_kv_file,
+    validate_ban_cidr,
     validate_ban_mode,
     validate_bantime,
+    validate_cidr_note,
     validate_custom_rule,
     validate_domain,
     validate_int_range,
@@ -218,6 +222,14 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
 
     def version_string(self) -> str:
         return ""
+
+    def setup(self) -> None:
+        if isinstance(self.request, ssl.SSLSocket):
+            # Run TLS handshake inside the worker thread with a tight timeout so stalled scans never block accept().
+            self.request.settimeout(5.0)
+            self.request.do_handshake()
+        super().setup()
+        self.connection.settimeout(30.0)
 
     def log_message(self, format: str, *args: Any) -> None:
         # Suppress verbose per-request stdout logs to keep journal clean.
@@ -421,6 +433,8 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
                 self._send_json(200, 0, "ok", status_data)
             except SecurityCliError as exc:
                 self._send_json(500, 500, str(exc))
+            except Exception as exc:
+                self._send_json(500, 500, f"状态采集异常: {exc}")
             return
         if subpath == "/api/logs":
             if not self._require_auth(check_csrf=False):
@@ -514,6 +528,23 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
             except (ValidationError, SecurityCliError) as exc:
                 self._send_json(400, 400, str(exc))
             return
+        if subpath == "/api/config/export":
+            if not self._require_auth(check_csrf=False):
+                return
+            try:
+                blob = self.rt.ops.build_config_export_tar_bytes()
+            except SecurityCliError as exc:
+                self._send_json(400, 400, str(exc))
+                return
+            fname = f"qilnmp-security-rules-{datetime.datetime.now().strftime('%Y%m%d-%H%M%S')}.tar.gz"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/gzip")
+            self._send_common_security_headers(is_api=True)
+            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
+            self.send_header("Content-Length", str(len(blob)))
+            self.end_headers()
+            self.wfile.write(blob)
+            return
 
         self._send_silent_404()
 
@@ -563,6 +594,15 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
         if subpath == "/api/ips/whitelist":
             self._handle_whitelist(body)
             return
+        if subpath == "/api/ips/cidr-ban":
+            self._handle_cidr_ban(body, ban=True)
+            return
+        if subpath == "/api/ips/cidr-unban":
+            self._handle_cidr_ban(body, ban=False)
+            return
+        if subpath == "/api/ips/cidr-sync":
+            self._handle_cidr_sync()
+            return
         if subpath == "/api/tamper/dirs":
             self._handle_tamper_dirs(body)
             return
@@ -589,6 +629,12 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
             return
         if subpath == "/api/waf/settings":
             self._handle_waf_settings(body)
+            return
+        if subpath == "/api/hardening/stealth":
+            self._handle_hardening_toggle(body, "stealth")
+            return
+        if subpath == "/api/hardening/sshd-f2b":
+            self._handle_hardening_toggle(body, "sshd_f2b")
             return
         if subpath == "/api/panel/settings":
             self._handle_panel_settings(body, conf, entry_path)
@@ -695,9 +741,15 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
         except ValidationError as exc:
             self._send_json(400, 400, str(exc))
             return
-        if ban and ip == self._client_ip():
-            self._send_json(400, 400, "为防止将自己锁在门外，不允许在面板中封禁当前登录 IP")
-            return
+        if ban:
+            client_ip = self._client_ip()
+            try:
+                norm_client = str(ipaddress.ip_address(client_ip))
+            except ValueError:
+                norm_client = client_ip
+            if ip == norm_client or ipaddress.ip_address(ip).is_loopback:
+                self._send_json(400, 400, "为防止将自己锁在门外，不允许在面板中封禁当前登录 IP 或回环地址")
+                return
         try:
             out = self.rt.ops.ban_ip(ip) if ban else self.rt.ops.unban_ip(ip)
             self._send_json(200, 0, out or "操作成功")
@@ -717,6 +769,52 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
         try:
             out = self.rt.ops.whitelist(action, target)
             self._send_json(200, 0, out or "白名单已更新")
+        except SecurityCliError as exc:
+            self._send_json(500, 500, str(exc))
+
+    def _handle_cidr_ban(self, body: Dict[str, Any], ban: bool) -> None:
+        try:
+            cidr = validate_ban_cidr(body.get("cidr"))
+            note = validate_cidr_note(body.get("note")) if ban else ""
+        except ValidationError as exc:
+            self._send_json(400, 400, str(exc))
+            return
+
+        if ban:
+            try:
+                client_addr = ipaddress.ip_address(self._client_ip())
+                net = ipaddress.ip_network(cidr, strict=False)
+                if client_addr.version == net.version and client_addr in net:
+                    self._send_json(
+                        400,
+                        400,
+                        f"为防止将自己锁在门外，不允许封禁包含当前登录 IP ({client_addr}) 的网段",
+                    )
+                    return
+            except ValueError:
+                pass
+
+        try:
+            out = self.rt.ops.ban_cidr(cidr, note) if ban else self.rt.ops.unban_cidr(cidr)
+            self._send_json(200, 0, out or "操作成功")
+        except SecurityCliError as exc:
+            self._send_json(500, 500, str(exc))
+
+    def _handle_cidr_sync(self) -> None:
+        try:
+            out = self.rt.ops.sync_cidr_bans()
+            self._send_json(200, 0, out or "网段规则已同步")
+        except SecurityCliError as exc:
+            self._send_json(500, 500, str(exc))
+
+    def _handle_hardening_toggle(self, body: Dict[str, Any], kind: str) -> None:
+        enabled = bool(body.get("enabled"))
+        try:
+            if kind == "stealth":
+                out = self.rt.ops.set_stealth_mode(enabled)
+            else:
+                out = self.rt.ops.set_sshd_f2b(enabled)
+            self._send_json(200, 0, out or "配置已更新")
         except SecurityCliError as exc:
             self._send_json(500, 500, str(exc))
 
@@ -851,7 +949,11 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
                 self._send_json(400, 400, str(exc))
                 return
             new_hash = hash_pbkdf2_password(new_pw)
-            new_conf = self.rt.ops.update_panel_conf_fields({"PANEL_PASS_HASH": new_hash})
+            try:
+                new_conf = self.rt.ops.update_panel_conf_fields({"PANEL_PASS_HASH": new_hash})
+            except OSError as exc:
+                self._send_json(500, 500, f"保存面板配置失败: {exc}")
+                return
             self.rt.update_conf_in_memory(new_conf)
             self.rt.sessions.clear_all()
             self._send_json(
@@ -865,7 +967,11 @@ class SecurityPanelHandler(BaseHTTPRequestHandler):
 
         if action == "reset_entry":
             new_entry = generate_entry_path()
-            new_conf = self.rt.ops.update_panel_conf_fields({"PANEL_ENTRY_PATH": new_entry})
+            try:
+                new_conf = self.rt.ops.update_panel_conf_fields({"PANEL_ENTRY_PATH": new_entry})
+            except OSError as exc:
+                self._send_json(500, 500, f"保存面板配置失败: {exc}")
+                return
             self.rt.update_conf_in_memory(new_conf)
             self.rt.sessions.clear_all()
             self._send_json(
@@ -945,7 +1051,21 @@ class ReusableThreadingHTTPServer(ThreadingHTTPServer):
 
     def __init__(self, server_address: Tuple[str, int], handler_cls, runtime: PanelRuntime):
         self.runtime = runtime
+        self.ssl_context: Optional[ssl.SSLContext] = None
         super().__init__(server_address, handler_cls)
+
+    def get_request(self) -> Tuple[Any, Any]:
+        conn, addr = self.socket.accept()
+        conn.settimeout(10.0)
+        if self.ssl_context is not None:
+            conn = self.ssl_context.wrap_socket(conn, server_side=True, do_handshake_on_connect=False)
+        return conn, addr
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _exc_type, exc_val, _tb = sys.exc_info()
+        if isinstance(exc_val, (ssl.SSLError, TimeoutError, socket.timeout, ConnectionResetError, BrokenPipeError)):
+            return
+        super().handle_error(request, client_address)
 
 
 def run_server(conf_path: str, static_dir: str, no_tls: bool = False) -> None:
@@ -964,7 +1084,7 @@ def run_server(conf_path: str, static_dir: str, no_tls: bool = False) -> None:
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=cert_file, keyfile=key_file)
-        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+        httpd.ssl_context = ctx
 
     def _shutdown_handler(_signum: int, _frame: Any) -> None:
         threading.Thread(target=httpd.shutdown, daemon=True).start()

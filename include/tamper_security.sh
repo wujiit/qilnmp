@@ -298,6 +298,34 @@ QILNMP_tamper_build_dir_pattern() {
   (IFS='|'; echo "${parts[*]}")
 }
 
+QILNMP_tamper_timer_unit_name() {
+  local domain="$1"
+  local safe_dom
+  safe_dom=$(printf '%s' "${domain}" | tr -c 'A-Za-z0-9_.-' '_')
+  echo "qilnmp-tamper-timer-${safe_dom}"
+}
+
+QILNMP_tamper_cancel_timer() {
+  local domain="$1"
+  local pid_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.pid"
+  local info_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.info"
+  local unit_name
+  unit_name=$(QILNMP_tamper_timer_unit_name "${domain}")
+
+  if [ "${QILNMP_TAMPER_FROM_TIMER:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop "${unit_name}.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit_name}.service" >/dev/null 2>&1 || true
+  fi
+  if [ -f "${pid_file}" ]; then
+    local tpid
+    tpid=$(cat "${pid_file}" 2>/dev/null)
+    if [[ "${tpid}" =~ ^[0-9]+$ ]] && [ "${tpid}" != "$$" ] && [ "${tpid}" != "${PPID:-0}" ] && [ "${QILNMP_TAMPER_FROM_TIMER:-0}" != "1" ]; then
+      kill -9 "${tpid}" >/dev/null 2>&1 || true
+    fi
+  fi
+  rm -f "${pid_file}" "${info_file}"
+}
+
 QILNMP_tamper_apply_vhost_rule() {
   local vhost_conf="$1"
   local dir_pattern
@@ -308,34 +336,127 @@ QILNMP_tamper_apply_vhost_rule() {
   tmp_conf=$(mktemp /tmp/qilnmp-vhost.XXXXXX)
   cp -a "${vhost_conf}" "${bak_conf}"
 
-  # 先清理旧块，确保规则可幂等更新
-  sed '/# QILNMP_TAMPER_BEGIN/,/# QILNMP_TAMPER_END/d' "${vhost_conf}" > "${tmp_conf}"
+  # 先清理旧块（需同时存在 BEGIN 和 END 才按范围删除），确保规则可幂等更新
+  if grep -q '# QILNMP_TAMPER_BEGIN' "${vhost_conf}" && grep -q '# QILNMP_TAMPER_END' "${vhost_conf}"; then
+    sed '/# QILNMP_TAMPER_BEGIN/,/# QILNMP_TAMPER_END/d' "${vhost_conf}" > "${tmp_conf}"
+  else
+    cp -a "${vhost_conf}" "${tmp_conf}"
+  fi
 
   local out_conf
   out_conf=$(mktemp /tmp/qilnmp-vhost-out.XXXXXX)
 
-  awk -v pat="${dir_pattern}" '
-    BEGIN { inserted=0 }
-    /^[[:space:]]*root[[:space:]]+.*;/ && inserted==0 {
-      print $0
-      print "  # QILNMP_TAMPER_BEGIN"
-      print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
-      print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
-      print "  location ~* ^/(" pat ")/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
-      print "    deny all;"
-      print "    return 403;"
-      print "  }"
-      print "  # QILNMP_TAMPER_END"
-      inserted=1
-      next
-    }
-    { print }
-  ' "${tmp_conf}" > "${out_conf}"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "${tmp_conf}" "${out_conf}" "${dir_pattern}" << 'PYEOF'
+import re, sys
 
-  if ! grep -q 'QILNMP_TAMPER_BEGIN' "${out_conf}"; then
+src_path, dst_path, dir_pattern = sys.argv[1:4]
+raw = open(src_path, "r", encoding="utf-8", errors="replace").read()
+
+def build_tamper_lines(indent):
+    return [
+        f"{indent}# QILNMP_TAMPER_BEGIN\n",
+        f"{indent}# [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）\n",
+        f"{indent}# 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断\n",
+        f"{indent}location ~* ^/({dir_pattern})/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {{\n",
+        f"{indent}  deny all;\n",
+        f"{indent}  return 403;\n",
+        f"{indent}}}\n",
+        f"{indent}# QILNMP_TAMPER_END\n",
+    ]
+
+def inject_server_tamper(block_lines, force_all=False):
+    # Skip pure HTTP->HTTPS redirect blocks unless force_all=True
+    body_text = "\n".join(re.sub(r'#.*$', '', ln) for ln in block_lines)
+    has_root = bool(re.search(r'(?:^|[;{])\s*root\s+[^;]+;', body_text, re.M))
+    has_handler = bool(re.search(r'(?:^|[;{])\s*(?:location|proxy_pass)\b', body_text, re.M))
+    if not force_all and not has_root and not has_handler:
+        return block_lines, False
+
+    first = block_lines[0]
+    srv_indent = re.match(r'^(\s*)', first).group(1)
+    inner_indent = srv_indent + "  "
+
+    if len(block_lines) == 1:
+        m = re.match(r'^(.*?\bserver\s*\{)([ \t]*)(.*)$', first, re.S)
+        if m:
+            return [
+                f"{m.group(1)}\n",
+                *build_tamper_lines(inner_indent),
+                f"{inner_indent}{m.group(3).rstrip(chr(13) + chr(10)).lstrip()}\n",
+            ], True
+
+    # Prefer placing right after top-level `root ...;` if it appears BEFORE any `location` block,
+    # otherwise right after `server {` so regex order precedes `location ~ [^/]\.php`
+    depth = 0
+    for idx, ln in enumerate(block_lines):
+        st = re.sub(r'#.*$', '', ln).strip()
+        if idx == 0:
+            depth += st.count('{') - st.count('}')
+            continue
+        if depth == 1:
+            if re.match(r'^location\b', st):
+                break
+            if re.match(r'^root\s+[^;]+;', st):
+                ln_indent = re.match(r'^(\s*)', ln).group(1)
+                return [*block_lines[:idx + 1], *build_tamper_lines(ln_indent), *block_lines[idx + 1:]], True
+        depth += st.count('{') - st.count('}')
+
+    return [first, *build_tamper_lines(inner_indent), *block_lines[1:]], True
+
+def process(text, force_all=False):
+    out = []
+    brace_depth = 0
+    in_server = False
+    server_depth = -1
+    server_buf = []
+    injected = 0
+    for line in text.splitlines(keepends=True):
+        stripped = re.sub(r'#.*$', '', line).strip()
+        if not in_server and re.search(r'(?:^|\s)server\s*\{', stripped):
+            opens = stripped.count('{')
+            closes = stripped.count('}')
+            next_depth = brace_depth + opens - closes
+            if next_depth <= brace_depth:
+                res_lines, did = inject_server_tamper([line], force_all=force_all)
+                out.extend(res_lines)
+                if did:
+                    injected += 1
+                brace_depth = next_depth
+            else:
+                in_server = True
+                server_depth = next_depth
+                brace_depth = next_depth
+                server_buf = [line]
+            continue
+        opens = stripped.count('{')
+        closes = stripped.count('}')
+        next_depth = brace_depth + opens - closes
+        if in_server:
+            server_buf.append(line)
+            if next_depth < server_depth:
+                res_lines, did = inject_server_tamper(server_buf, force_all=force_all)
+                out.extend(res_lines)
+                if did:
+                    injected += 1
+                server_buf = []
+                in_server = False
+                server_depth = -1
+        else:
+            out.append(line)
+        brace_depth = next_depth
+    if server_buf:
+        out.extend(server_buf)
+    return "".join(out), injected
+
+result, cnt = process(raw, force_all=False)
+if cnt == 0:
+    result, cnt = process(raw, force_all=True)
+open(dst_path, "w", encoding="utf-8", newline="\n").write(result)
+PYEOF
+  else
     awk -v pat="${dir_pattern}" '
-      BEGIN { inserted=0 }
-      /^[[:space:]]*server[[:space:]]*{/ && inserted==0 {
+      /^[[:space:]]*root[[:space:]]+.*;/ {
         print $0
         print "  # QILNMP_TAMPER_BEGIN"
         print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
@@ -345,11 +466,28 @@ QILNMP_tamper_apply_vhost_rule() {
         print "    return 403;"
         print "  }"
         print "  # QILNMP_TAMPER_END"
-        inserted=1
         next
       }
       { print }
     ' "${tmp_conf}" > "${out_conf}"
+
+    if ! grep -q 'QILNMP_TAMPER_BEGIN' "${out_conf}"; then
+      awk -v pat="${dir_pattern}" '
+        /^[[:space:]]*server[[:space:]]*{/ {
+          print $0
+          print "  # QILNMP_TAMPER_BEGIN"
+          print "  # [QILNMP 防篡改] 严禁在静态及上传目录执行任何脚本（木马隔离规则）"
+          print "  # 说明：正常上传和浏览图片/附件 100% 正常，但任何脚本尝试在此目录执行都会被 403 阻断"
+          print "  location ~* ^/(" pat ")/.*\\.(php|php5|phps|phtml|sh|py|pl)$ {"
+          print "    deny all;"
+          print "    return 403;"
+          print "  }"
+          print "  # QILNMP_TAMPER_END"
+          next
+        }
+        { print }
+      ' "${tmp_conf}" > "${out_conf}"
+    fi
   fi
 
   cat "${out_conf}" > "${vhost_conf}"
@@ -457,8 +595,54 @@ QILNMP_tamper_enable() {
     if ! grep -q "DISALLOW_FILE_EDIT" "${webroot}/wp-config.php"; then
       if grep -q "stop editing" "${webroot}/wp-config.php"; then
         sed -i "/stop editing/i define('DISALLOW_FILE_EDIT', true); // QILNMP 安全防护: 禁用后台直接修改代码" "${webroot}/wp-config.php"
-      else
-        sed -i "2i define('DISALLOW_FILE_EDIT', true); // QILNMP 安全防护: 禁用后台直接修改代码" "${webroot}/wp-config.php"
+      elif command -v python3 >/dev/null 2>&1; then
+        python3 - "${webroot}/wp-config.php" << 'PYEOF'
+import re, sys
+
+fp = sys.argv[1]
+raw = open(fp, "r", encoding="utf-8", errors="replace").read()
+stmt = "define('DISALLOW_FILE_EDIT', true); // QILNMP 安全防护: 禁用后台直接修改代码\n"
+
+# Prefer inserting right before wp-settings.php require if present
+m_req = re.search(r"^[ \t]*(?:require|include)(?:_once)?\b[^\n]*wp-settings\.php[^\n]*$", raw, re.M)
+if m_req:
+    updated = raw[:m_req.start()] + stmt + raw[m_req.start():]
+else:
+    # Skip leading <?php, BOM, declare(...), namespace ..., and leading comments
+    pos = 0
+    m_php = re.match(r"^\ufeff?\s*<\?(?:php)?[ \t]*\r?\n?", raw)
+    if m_php:
+        pos = m_php.end()
+    while pos < len(raw):
+        ws = re.match(r"[ \t\r\n]+", raw[pos:])
+        if ws:
+            pos += ws.end()
+            continue
+        if raw.startswith("/*", pos):
+            end_c = raw.find("*/", pos + 2)
+            if end_c == -1:
+                break
+            pos = end_c + 2
+            continue
+        if raw.startswith("//", pos) or raw.startswith("#", pos):
+            nl = raw.find("\n", pos)
+            pos = len(raw) if nl == -1 else nl + 1
+            continue
+        m_decl = re.match(r"(?:declare|namespace)\b[^;]*;", raw[pos:], re.I)
+        if m_decl:
+            pos += m_decl.end()
+            continue
+        break
+    prefix = raw[:pos]
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    updated = prefix + stmt + raw[pos:]
+
+if updated != raw:
+    open(fp, "w", encoding="utf-8", newline="\n").write(updated)
+PYEOF
+      elif grep -q "wp-settings\.php" "${webroot}/wp-config.php"; then
+        sed -i "/wp-settings\.php/i define('DISALLOW_FILE_EDIT', true); // QILNMP 安全防护: 禁用后台直接修改代码" "${webroot}/wp-config.php"
       fi
       echo "${CSUCCESS}  [✓] WordPress 后台在线代码修改漏洞已封堵 (已启用 DISALLOW_FILE_EDIT)${CEND}"
     fi
@@ -476,18 +660,17 @@ QILNMP_tamper_enable() {
   done
   echo "${CSUCCESS}  [✓] 已将 ${locked_count} 个关键核心文件打上底层只读锁 (防止被挂马与篡改)${CEND}"
 
-  # 6. 清理可能存在的维护模式倒计时锁
-  local pid_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.pid"
-  local info_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.info"
-  if [ -f "${pid_file}" ]; then
-    kill -9 "$(cat "${pid_file}")" >/dev/null 2>&1
-    rm -f "${pid_file}" "${info_file}"
-  fi
+  # 6. 清理可能存在的维护模式倒计时锁（定时器到期自调用时跳过自杀，留给定时器收尾记录日志）
+  QILNMP_tamper_cancel_timer "${domain}"
 
   # 7. 记录状态
   mkdir -p "${QILNMP_SECURITY_ROOT}"
   echo "ENABLED" > "${QILNMP_SECURITY_ROOT}/tamper_${domain}.state"
-  QILNMP_security_log_event "站点 [${domain}] 开启防篡改 (锁定 ${locked_count} 个核心文件 + Nginx 静态目录脚本隔离生效)"
+  if [ "${QILNMP_TAMPER_FROM_TIMER:-0}" == "1" ]; then
+    QILNMP_security_log_event "站点 [${domain}] 临时维护模式到期，系统已自动重新上锁！(锁定 ${locked_count} 个核心文件)"
+  else
+    QILNMP_security_log_event "站点 [${domain}] 开启防篡改 (锁定 ${locked_count} 个核心文件 + Nginx 静态目录脚本隔离生效)"
+  fi
 
   echo
   echo "${CSUCCESS}=======================================================================${CEND}"
@@ -523,16 +706,26 @@ QILNMP_tamper_disable() {
   done
   echo "${CSUCCESS}  [✓] 关键文件只读锁定已解除${CEND}"
 
-  # 2. 移除 Nginx 上传与静态目录隔离规则
-  if [ -f "${vhost_conf}" ] && grep -q 'QILNMP_TAMPER_BEGIN' "${vhost_conf}"; then
+  # 2. 移除 Nginx 上传与静态目录隔离规则（先备份再校验，失败回滚）
+  if [ -f "${vhost_conf}" ] && grep -q '# QILNMP_TAMPER_BEGIN' "${vhost_conf}" && grep -q '# QILNMP_TAMPER_END' "${vhost_conf}"; then
+    local bak_conf
+    bak_conf=$(mktemp /tmp/qilnmp-tamper-dis.XXXXXX)
+    cp -a "${vhost_conf}" "${bak_conf}"
     sed -i '/# QILNMP_TAMPER_BEGIN/,/# QILNMP_TAMPER_END/d' "${vhost_conf}"
-    "${web_install_dir}/sbin/nginx" -t >/dev/null 2>&1 && "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1
-    echo "${CSUCCESS}  [✓] Nginx 静态目录脚本限制规则已移除${CEND}"
+    if "${web_install_dir}/sbin/nginx" -t >/dev/null 2>&1; then
+      "${web_install_dir}/sbin/nginx" -s reload >/dev/null 2>&1 || true
+      rm -f "${bak_conf}"
+      echo "${CSUCCESS}  [✓] Nginx 静态目录脚本限制规则已移除${CEND}"
+    else
+      cp -a "${bak_conf}" "${vhost_conf}"
+      rm -f "${bak_conf}"
+      echo "${CFAILURE}  [✗] 移除防篡改 Nginx 规则后校验失败，已自动回滚${CEND}" >&2
+      return 1
+    fi
   fi
 
   # 3. 清理维护模式与状态文件
-  rm -f "${QILNMP_SECURITY_ROOT}/maintenance_${domain}.pid"
-  rm -f "${QILNMP_SECURITY_ROOT}/maintenance_${domain}.info"
+  QILNMP_tamper_cancel_timer "${domain}"
   rm -f "${QILNMP_SECURITY_ROOT}/tamper_${domain}.state"
   QILNMP_security_log_event "站点 [${domain}] 关闭防篡改保护 (恢复默认可写权限)"
 
@@ -569,10 +762,7 @@ QILNMP_tamper_unlock() {
   # 2. 清理可能遗留的旧后台任务
   local pid_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.pid"
   local info_file="${QILNMP_SECURITY_ROOT}/maintenance_${domain}.info"
-  if [ -f "${pid_file}" ]; then
-    kill -9 "$(cat "${pid_file}")" >/dev/null 2>&1
-    rm -f "${pid_file}" "${info_file}"
-  fi
+  QILNMP_tamper_cancel_timer "${domain}"
 
   # 3. 记录维护模式到期时间
   mkdir -p "${QILNMP_SECURITY_ROOT}"
@@ -586,18 +776,29 @@ START_TS='${start_ts}'
 EXPIRE_TS='${expire_ts}'
 EOF
 
-  local script_dir
+  local script_dir timer_started=0 unit_name
   script_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+  unit_name=$(QILNMP_tamper_timer_unit_name "${domain}")
   QILNMP_security_log_event "站点 [${domain}] 开启临时维护模式 (时效: ${minutes} 分钟)"
 
   # 4. 启动后台守护任务：等待指定时间后自动执行重新加锁
-  (
-    sleep $((minutes * 60))
-    "${script_dir}/security.sh" --tamper-lock "${domain}" >/dev/null 2>&1
-    QILNMP_security_log_event "站点 [${domain}] 临时维护模式到期，系统已在后台自动重新上锁！"
-    rm -f "${pid_file}" "${info_file}"
-  ) >/dev/null 2>&1 &
-  echo $! > "${pid_file}"
+  if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop "${unit_name}.service" >/dev/null 2>&1 || true
+    systemctl reset-failed "${unit_name}.service" >/dev/null 2>&1 || true
+    if systemd-run --quiet --no-block --unit="${unit_name}" \
+      /bin/bash -c 'sleep "$1"; export QILNMP_TAMPER_FROM_TIMER=1; "$2/security.sh" --tamper-lock "$3" >/dev/null 2>&1; rm -f "$4" "$5"' \
+      _ "$((minutes * 60))" "${script_dir}" "${domain}" "${pid_file}" "${info_file}" >/dev/null 2>&1; then
+      timer_started=1
+    fi
+  fi
+  if [ "${timer_started}" != "1" ]; then
+    (
+      sleep $((minutes * 60))
+      QILNMP_TAMPER_FROM_TIMER=1 "${script_dir}/security.sh" --tamper-lock "${domain}" >/dev/null 2>&1
+      rm -f "${pid_file}" "${info_file}"
+    ) >/dev/null 2>&1 &
+    echo $! > "${pid_file}"
+  fi
 
   echo
   echo "${CSUCCESS}=======================================================================${CEND}"

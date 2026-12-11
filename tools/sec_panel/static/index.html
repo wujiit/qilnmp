@@ -6,7 +6,7 @@
   <!--QILNMP_BASE-->
   <title>QILNMP 安全防护中心</title>
   <link rel="icon" href="data:,">
-  <link rel="stylesheet" href="static/style.css">
+  <link rel="stylesheet" href="static/style.css?v=20261207_3">
 </head>
 <body>
 
@@ -68,28 +68,59 @@
         <button type="button" class="tab-btn" data-tab="logs">拦截日志与面板安全</button>
       </nav>
 
+      <div id="status-error-banner" class="alert alert-danger hidden" style="display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px;">
+        <span id="status-error-text">状态数据加载失败，请检查面板后端状态或重试。</span>
+        <button id="btn-retry-status" type="button" class="btn btn-sm" style="flex-shrink: 0;">重试加载</button>
+      </div>
+
       <!-- Tab 1: 安全总览 -->
       <section id="tab-overview" class="tab-pane">
         <div class="grid-4">
-          <div class="stat-card">
-            <div class="stat-label">防 CC / 自动拉黑</div>
+          <div class="stat-card stat-card-kpi">
+            <div class="stat-kpi-head">
+              <div class="stat-label" style="margin-bottom: 0;">防护状态</div>
+              <span class="stat-kpi-icon green" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="M9 12l2 2 4-4"/></svg>
+              </span>
+            </div>
             <div class="stat-value"><span id="ov-cc-status">-</span></div>
             <div class="stat-meta" id="ov-cc-meta">-</div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">当前已封禁 IP</div>
-            <div class="stat-value num" id="ov-ban-count">0</div>
-            <div class="stat-meta">Fail2ban 与 Nginx 7层合计</div>
+
+          <div class="stat-card stat-card-kpi">
+            <div class="stat-kpi-head">
+              <div class="stat-label" style="margin-bottom: 0;">今日拦截攻击</div>
+              <span class="stat-kpi-icon blue" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>
+              </span>
+            </div>
+            <div class="stat-value num">
+              <span id="ov-today-attacks">0 次</span>
+              <span id="ov-today-delta" class="badge hidden">-</span>
+            </div>
+            <div class="stat-meta" id="ov-today-meta">WAF拦截 0 · Fail2ban拉黑 0</div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">网站防篡改保护</div>
-            <div class="stat-value num" id="ov-tamper-count">0 / 0</div>
-            <div class="stat-meta">核心文件只读锁 + 木马隔离</div>
+
+          <div class="stat-card stat-card-kpi">
+            <div class="stat-kpi-head">
+              <div class="stat-label" id="ov-req-label" style="margin-bottom: 0;">Nginx 累计请求</div>
+              <span class="stat-kpi-icon teal" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg>
+              </span>
+            </div>
+            <div class="stat-value num" id="ov-nginx-requests">-</div>
+            <div class="stat-meta" id="ov-nginx-meta">当前已封禁 IP: 0 个</div>
           </div>
-          <div class="stat-card">
-            <div class="stat-label">CDN 真实访问 IP</div>
-            <div class="stat-value" id="ov-realip-status">-</div>
-            <div class="stat-meta" id="ov-realip-meta">-</div>
+
+          <div class="stat-card stat-card-kpi">
+            <div class="stat-kpi-head">
+              <div class="stat-label" style="margin-bottom: 0;">系统运行时长</div>
+              <span class="stat-kpi-icon slate" aria-hidden="true">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg>
+              </span>
+            </div>
+            <div class="stat-value num" id="ov-uptime-val">-</div>
+            <div class="stat-meta" id="ov-tamper-meta">防篡改 0/0 · CDN: 直连模式</div>
           </div>
         </div>
 
@@ -97,9 +128,29 @@
 
         <div class="card">
           <div class="card-head">
+            <div>
+              <h2 class="card-title">24 小时攻击拦截趋势（轻量直读）</h2>
+              <div class="field-hint" style="margin-top: 2px;">仅读取 <span class="mono">qilnmp_waf.log</span> 与 <span class="mono">fail2ban.log</span>，不扫描站点正常访问大日志，无后台定时任务。</div>
+            </div>
+            <div class="trend-legend">
+              <span><span class="trend-dot" style="background: #2563eb;"></span>WAF 拦截/命中</span>
+              <span><span class="trend-dot" style="background: #0f766e;"></span>Fail2ban 拉黑</span>
+              <span id="ov-trend-summary" class="badge num">24h: 0 / 0</span>
+            </div>
+          </div>
+          <div id="ov-trend-wrap" class="trend-chart-wrap">
+            <svg id="ov-trend-svg" class="trend-svg" viewBox="0 0 760 210" role="img" aria-label="24小时攻击拦截趋势图"></svg>
+            <div id="ov-trend-tooltip" class="trend-tooltip hidden"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
             <h2 class="card-title">一键防御开关与工作原理</h2>
             <div class="actions-cell">
               <span id="ov-waf-badge" class="badge">轻量 WAF: 未启用</span>
+              <button id="btn-toggle-stealth" type="button" class="btn btn-sm">防IP直连(444): 未开启</button>
+              <button id="btn-toggle-sshd-f2b" type="button" class="btn btn-sm">SSH防爆破: 未开启</button>
               <button id="btn-toggle-cc" type="button" class="btn btn-primary">开启防 CC</button>
             </div>
           </div>
@@ -453,13 +504,48 @@
 
           <div class="card">
             <div class="card-head">
-              <h2 class="card-title">手动拉黑恶意 IP</h2>
+              <h2 class="card-title">手动拉黑恶意 IP（单个 IP）</h2>
             </div>
-            <p class="card-desc">发现异常扫描或攻击 IP 时，可直接加入 Nginx 7 层封禁与 Fail2ban 监狱立即阻断。</p>
+            <p class="card-desc">发现单个异常扫描或攻击 IP 时，直接加入 Nginx 7 层封禁与 Fail2ban 监狱立即阻断。</p>
             <div class="input-row">
               <input id="ban-input" class="input mono" type="text" placeholder="输入单个 IPv4 或 IPv6 地址">
               <button id="btn-ban-ip" type="button" class="btn btn-danger">立即拉黑</button>
             </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+                <h2 class="card-title">永久拉黑 IP 网段（系统防火墙 + Nginx 7层）</h2>
+                <span id="cidr-backend-badge" class="badge">后端检测中</span>
+                <span id="cidr-total-badge" class="badge num">共 0 条</span>
+              </div>
+              <div class="field-hint" style="margin-top: 3px;">
+                独立持久化存储，不依赖 Fail2ban 临时队列；支持 <span class="mono">185.220.101.0/24</span> 或简写 <span class="mono">185.220.101.x</span>（IPv4 最宽限 /16，自动屏蔽与白名单/当前 IP 重叠网段）。
+              </div>
+            </div>
+            <button id="btn-cidr-sync" type="button" class="btn btn-sm">同步规则到防火墙</button>
+          </div>
+          <div class="input-row" style="margin-bottom: 12px;">
+            <input id="cidr-ban-input" class="input mono" type="text" placeholder="输入网段，如 185.220.101.0/24 或 185.220.101.x">
+            <input id="cidr-ban-note" class="input" type="text" maxlength="40" placeholder="可选备注（如 恶意代理段）" style="max-width: 240px;">
+            <button id="btn-cidr-ban" type="button" class="btn btn-danger">永久封禁网段</button>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>封禁网段 (CIDR)</th>
+                  <th>备注</th>
+                  <th>添加时间</th>
+                  <th>生效层级</th>
+                  <th>操作</th>
+                </tr>
+              </thead>
+              <tbody id="cidr-bans-tbody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -521,6 +607,8 @@
               <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scan">敏感文件扫描陷阱 (.env/.git)</button>
               <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scan404">全站 404/403 泛扫防护</button>
               <button type="button" class="btn btn-sm rule-preset-btn" data-preset="scraper">高频接口 / 搜索采集防护</button>
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="emptyref">空 Referer 全站防采集</button>
+              <button type="button" class="btn btn-sm rule-preset-btn" data-preset="ajaxbot">假 UA / 429 接口联动封禁</button>
             </div>
           </div>
 
@@ -555,11 +643,40 @@
             </div>
           </div>
 
-          <div class="field">
-            <label for="rule-logpath">监控的日志文件（可选择单个站点日志或全站通配符）</label>
-            <input id="rule-logpath" class="input mono" type="text" required placeholder="/data/wwwlogs/*nginx.log">
-            <div id="rule-avail-logs" class="preset-row"></div>
+          <div class="form-grid">
+            <div class="field">
+              <label for="rule-referer-mode">Referer 来源过滤（可选）</label>
+              <select id="rule-referer-mode" class="select">
+                <option value="any">不限来源 (任意 Referer)</option>
+                <option value="empty">仅空 Referer ("-" 无头/直访)</option>
+                <option value="match">仅匹配指定 Referer 关键词</option>
+                <option value="exclude">排除指定 Referer 关键词 (仅抓外站或空来源)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="rule-referer-patterns">Referer 关键词（逗号分隔，模式为匹配/排除时必填）</label>
+              <input id="rule-referer-patterns" class="input mono" type="text" placeholder="如 /login 或 jingxialai.com">
+              <div class="field-hint">支持字母数字及 <span class="mono">_.:/+-</span>（如 <span class="mono">/login</span>）；“排除”模式可填本站域名</div>
+            </div>
+            <div class="field">
+              <label for="rule-ua-patterns">User-Agent 关键词过滤（可选，逗号分隔）</label>
+              <input id="rule-ua-patterns" class="input mono" type="text" placeholder="如 Chrome/131.,python-requests">
+              <div class="field-hint">留空不限 UA；填写后仅命中含指定特征的 UA（搭配路径/状态码防全站误杀）</div>
+            </div>
           </div>
+
+          <div class="form-grid">
+            <div class="field" style="grid-column: span 2;">
+              <label for="rule-exclude-paths">豁免放行路径（可选，不计入此规则，逗号分隔）</label>
+              <input id="rule-exclude-paths" class="input mono" type="text" placeholder="如 /wp-admin/,/api/auth/status,/api/image-proxy">
+              <div class="field-hint">必须以 <span class="mono">/</span> 开头，适合在全站规则或空 Referer 规则下豁免后台、图片代理与登录心跳</div>
+            </div>
+            <div class="field">
+              <label for="rule-logpath">监控的日志文件（点击标签可多选叠加，或填 *nginx.log）</label>
+              <input id="rule-logpath" class="input mono" type="text" required placeholder="/data/wwwlogs/*nginx.log">
+            </div>
+          </div>
+          <div id="rule-avail-logs" class="preset-row" style="margin-bottom: 14px;"></div>
 
           <div class="form-grid">
             <div class="field">
@@ -856,6 +973,14 @@
                   <button id="btn-panel-port" type="button" class="btn">修改端口</button>
                 </div>
               </div>
+
+              <div class="field" style="margin-bottom: 0;">
+                <label>安全规则配置导出备份</label>
+                <div class="input-row">
+                  <button id="btn-export-config" type="button" class="btn">导出安全规则备份 (.tar.gz)</button>
+                </div>
+                <div class="field-hint">包含防 CC、WAF、自定义规则、CDN、CIDR 黑名单与防篡改配置（自动剔除面板密码、会话与私钥）。</div>
+              </div>
             </div>
 
             <div>
@@ -969,6 +1094,6 @@
 
   <div id="toast-wrap" class="toast-wrap" aria-live="polite"></div>
 
-  <script src="static/app.js"></script>
+  <script src="static/app.js?v=20261207_3"></script>
 </body>
 </html>

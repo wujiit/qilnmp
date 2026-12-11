@@ -244,47 +244,88 @@ import os, re, sys
 main_conf = os.path.realpath(sys.argv[1])
 files = sys.argv[2:]
 
+def normalize_server_waf_block(block_lines):
+    # Remove any old QILNMP_WAF_BEGIN..QILNMP_WAF_END block so legacy bottom-placed includes migrate cleanly to top of server {}
+    cleaned = []
+    skip_waf = False
+    for bl in block_lines:
+        if "QILNMP_WAF_BEGIN" in bl:
+            skip_waf = True
+            continue
+        if skip_waf:
+            if "QILNMP_WAF_END" in bl:
+                skip_waf = False
+            continue
+        cleaned.append(bl)
+
+    if not cleaned:
+        return cleaned
+
+    first = cleaned[0]
+    indent = re.match(r'^(\s*)', first).group(1)
+    waf_block = [
+        f"{indent}  # QILNMP_WAF_BEGIN\n",
+        f"{indent}  include security/qilnmp-waf-server.conf;\n",
+        f"{indent}  # QILNMP_WAF_END\n",
+    ]
+    # Single-line server { ... } (opened and closed on the same line)
+    if len(cleaned) == 1:
+        m = re.match(r'^(.*?\bserver\s*\{)([ \t]*)(.*)$', first, re.S)
+        if m:
+            head, _ws, tail = m.group(1), m.group(2), m.group(3)
+            tail_body = tail.rstrip("\r\n")
+            eol = "\n"
+            return [
+                f"{head}{eol}",
+                *waf_block,
+                f"{indent}  {tail_body.lstrip()}{eol}",
+            ]
+    return [first, *waf_block, *cleaned[1:]]
+
 def inject_server_includes(raw_text):
-    # Remove any partial/corrupt markers only if mismatched, otherwise skip servers that already contain QILNMP_WAF_BEGIN
     out = []
     lines = raw_text.splitlines(keepends=True)
     brace_depth = 0
     in_server = False
     server_depth = -1
-    server_has_waf = False
+    server_buf = []
 
     for line in lines:
         stripped = re.sub(r'#.*$', '', line).strip()
-        if 'QILNMP_WAF_BEGIN' in line and in_server:
-            server_has_waf = True
 
-        # Check server { entry outside server
         if not in_server and re.search(r'(?:^|\s)server\s*\{', stripped):
-            in_server = True
-            server_depth = brace_depth + stripped.count('{') - stripped.count('}')
-            server_has_waf = False
-            brace_depth += line.count('{') - line.count('}')
-            # Handle single-line server { ... }
-            if in_server and brace_depth < server_depth:
-                in_server = False
-            out.append(line)
+            opens = stripped.count('{')
+            closes = stripped.count('}')
+            next_depth = brace_depth + opens - closes
+            if next_depth <= brace_depth:
+                # Single-line server { ... }
+                out.extend(normalize_server_waf_block([line]))
+                brace_depth = next_depth
+            else:
+                in_server = True
+                server_depth = next_depth
+                brace_depth = next_depth
+                server_buf = [line]
             continue
 
         opens = stripped.count('{')
         closes = stripped.count('}')
         next_depth = brace_depth + opens - closes
 
-        if in_server and next_depth < server_depth:
-            if not server_has_waf:
-                indent = re.match(r'^(\s*)', line).group(1)
-                out.append(f"{indent}  # QILNMP_WAF_BEGIN\n")
-                out.append(f"{indent}  include security/qilnmp-waf-server.conf;\n")
-                out.append(f"{indent}  # QILNMP_WAF_END\n")
-            in_server = False
-            server_has_waf = False
+        if in_server:
+            server_buf.append(line)
+            if next_depth < server_depth:
+                out.extend(normalize_server_waf_block(server_buf))
+                server_buf = []
+                in_server = False
+                server_depth = -1
+        else:
+            out.append(line)
 
         brace_depth = next_depth
-        out.append(line)
+
+    if server_buf:
+        out.extend(server_buf)
 
     return "".join(out)
 
@@ -296,23 +337,36 @@ for fp in files:
         continue
 
     updated = orig
-    if os.path.realpath(fp) == main_conf and "QILNMP_WAF_HTTP_BEGIN" not in updated:
-        if re.search(r'^\s*include\s+vhost/\*\.conf;\s*$', updated, re.M):
-            updated = re.sub(
-                r'^(\s*)(include\s+vhost/\*\.conf;\s*)$',
-                r'\1# QILNMP_WAF_HTTP_BEGIN\n\1include security/qilnmp-waf-http.conf;\n\1# QILNMP_WAF_HTTP_END\n\1\2',
-                updated,
-                count=1,
-                flags=re.M,
-            )
-        else:
-            # Fallback: right after http {
-            updated = re.sub(
-                r'(http\s*\{[^\n]*\n)',
-                r'\1  # QILNMP_WAF_HTTP_BEGIN\n  include security/qilnmp-waf-http.conf;\n  # QILNMP_WAF_HTTP_END\n',
-                updated,
-                count=1,
-            )
+    if os.path.realpath(fp) == main_conf:
+        # Must be placed at the top of http {} before any server {} block (including default_server in nginx.conf),
+        # otherwise access_log ... qilnmp_waf in qilnmp-waf-server.conf fails nginx -t with unknown log format.
+        if "QILNMP_WAF_HTTP_BEGIN" in updated:
+            m_srv = re.search(r'(?:^|\s)server\s*\{', updated, re.M)
+            m_waf = re.search(r'QILNMP_WAF_HTTP_BEGIN', updated)
+            if m_waf and m_srv and m_waf.start() > m_srv.start():
+                updated = re.sub(
+                    r'^[ \t]*# QILNMP_WAF_HTTP_BEGIN\r?\n[ \t]*include\s+security/qilnmp-waf-http\.conf;\r?\n[ \t]*# QILNMP_WAF_HTTP_END\r?\n?',
+                    '',
+                    updated,
+                    flags=re.M,
+                )
+        if "QILNMP_WAF_HTTP_BEGIN" not in updated:
+            if re.search(r'^[ \t]*http\s*\{[^\n]*\n', updated, re.M):
+                updated = re.sub(
+                    r'^([ \t]*http\s*\{[^\n]*\n)',
+                    r'\1  # QILNMP_WAF_HTTP_BEGIN\n  include security/qilnmp-waf-http.conf;\n  # QILNMP_WAF_HTTP_END\n',
+                    updated,
+                    count=1,
+                    flags=re.M,
+                )
+            elif re.search(r'^\s*include\s+vhost/\*\.conf;\s*$', updated, re.M):
+                updated = re.sub(
+                    r'^(\s*)(include\s+vhost/\*\.conf;\s*)$',
+                    r'\1# QILNMP_WAF_HTTP_BEGIN\n\1include security/qilnmp-waf-http.conf;\n\1# QILNMP_WAF_HTTP_END\n\1\2',
+                    updated,
+                    count=1,
+                    flags=re.M,
+                )
 
     updated = inject_server_includes(updated)
 
@@ -383,7 +437,7 @@ EOF
   local scanner_method_rules='  default "";'
   if [ "${WAF_RULE_SCANNERS}" == "1" ]; then
     scanner_ua_rules='  default "";
-  "~*(sqlmap|nikto|nmap|masscan|acunetix|netsparker|appscan|nessus|openvas|dirbuster|gobuster|wfuzz|ffuf|zgrab|wpscan|nuclei|havij|pangolin|jbrofuzz|w3af|hydra)" "scanner";'
+  "~*\b(?:sqlmap|nikto|nmap|masscan|acunetix|netsparker|appscan|nessus|openvas|dirbuster|gobuster|wfuzz|ffuf|zgrab|wpscan|nuclei|havij|pangolin|jbrofuzz|w3af|hydra)\b" "scanner";'
     scanner_method_rules='  default "";
   "~*^(TRACE|TRACK)$" "method";'
   fi
@@ -441,7 +495,6 @@ ${site_rules}}
 map \$uri \$qilnmp_waf_core_skip {
   default 0;
   "~*^/\.well-known/" 1;
-  "~*^/wp-admin/" 1;
 }
 
 map \$uri \$qilnmp_waf_uri_skip {
@@ -634,6 +687,26 @@ QILNMP_waf_render_fail2ban() {
   Restart_fail2ban_service >/dev/null 2>&1 || true
 }
 
+QILNMP_waf_rollback_nginx() {
+  local backup_dir="$1"
+  local main_conf="$2"
+  local http_conf="$3"
+  local server_conf="$4"
+  local vhost_dir="$5"
+  local logrotate_file="/etc/logrotate.d/qilnmp-waf"
+
+  [ -f "${backup_dir}/nginx.conf" ] && cp -a "${backup_dir}/nginx.conf" "${main_conf}"
+  [ -f "${backup_dir}/qilnmp-waf-http.conf" ] && cp -a "${backup_dir}/qilnmp-waf-http.conf" "${http_conf}" || rm -f "${http_conf}"
+  [ -f "${backup_dir}/qilnmp-waf-server.conf" ] && cp -a "${backup_dir}/qilnmp-waf-server.conf" "${server_conf}" || rm -f "${server_conf}"
+  [ -f "${backup_dir}/qilnmp-waf.logrotate" ] && cp -a "${backup_dir}/qilnmp-waf.logrotate" "${logrotate_file}" || rm -f "${logrotate_file}"
+  if [ -d "${backup_dir}/vhost" ] && [ -d "${vhost_dir}" ]; then
+    local bvf
+    for bvf in "${backup_dir}/vhost"/*.conf; do
+      [ -f "${bvf}" ] && cp -a "${bvf}" "${vhost_dir}/$(basename "${bvf}")"
+    done
+  fi
+}
+
 QILNMP_waf_apply() {
   QILNMP_security_require_nginx || return 1
   QILNMP_waf_validate_all || return 1
@@ -654,6 +727,7 @@ QILNMP_waf_apply() {
   [ -f "${server_conf}" ] && cp -a "${server_conf}" "${backup_dir}/qilnmp-waf-server.conf"
   [ -f "${jail_file}" ] && cp -a "${jail_file}" "${backup_dir}/qilnmp-nginx-waf.jail"
   [ -f "${filter_file}" ] && cp -a "${filter_file}" "${backup_dir}/qilnmp-nginx-waf.filter"
+  [ -f "/etc/logrotate.d/qilnmp-waf" ] && cp -a "/etc/logrotate.d/qilnmp-waf" "${backup_dir}/qilnmp-waf.logrotate"
   if [ -d "${vhost_dir}" ]; then
     local vf
     for vf in "${vhost_dir}"/*.conf; do
@@ -662,22 +736,28 @@ QILNMP_waf_apply() {
   fi
 
   if [ "${WAF_ENABLED}" == "1" ]; then
-    QILNMP_waf_ensure_nginx_includes || return 1
+    QILNMP_waf_ensure_nginx_includes || {
+      QILNMP_waf_rollback_nginx "${backup_dir}" "${main_conf}" "${http_conf}" "${server_conf}" "${vhost_dir}"
+      return 1
+    }
+    if [ "${WAF_MODE}" == "block" ] && [ "${WAF_F2B_ENABLED}" == "1" ]; then
+      QILNMP_security_ensure_ban_ips_include || {
+        QILNMP_waf_rollback_nginx "${backup_dir}" "${main_conf}" "${http_conf}" "${server_conf}" "${vhost_dir}"
+        return 1
+      }
+    fi
     QILNMP_waf_write_logrotate
   fi
-  QILNMP_waf_render_nginx_confs || return 1
+  QILNMP_waf_render_nginx_confs || {
+    QILNMP_waf_rollback_nginx "${backup_dir}" "${main_conf}" "${http_conf}" "${server_conf}" "${vhost_dir}"
+    return 1
+  }
 
-  if ! QILNMP_security_test_nginx; then
-    [ -f "${backup_dir}/nginx.conf" ] && cp -a "${backup_dir}/nginx.conf" "${main_conf}"
-    [ -f "${backup_dir}/qilnmp-waf-http.conf" ] && cp -a "${backup_dir}/qilnmp-waf-http.conf" "${http_conf}" || rm -f "${http_conf}"
-    [ -f "${backup_dir}/qilnmp-waf-server.conf" ] && cp -a "${backup_dir}/qilnmp-waf-server.conf" "${server_conf}" || rm -f "${server_conf}"
-    if [ -d "${backup_dir}/vhost" ] && [ -d "${vhost_dir}" ]; then
-      local bvf
-      for bvf in "${backup_dir}/vhost"/*.conf; do
-        [ -f "${bvf}" ] && cp -a "${bvf}" "${vhost_dir}/$(basename "${bvf}")"
-      done
-    fi
+  local nginx_test_out=""
+  if ! nginx_test_out=$("${web_install_dir}/sbin/nginx" -t 2>&1); then
+    QILNMP_waf_rollback_nginx "${backup_dir}" "${main_conf}" "${http_conf}" "${server_conf}" "${vhost_dir}"
     echo "${CFAILURE}Error: nginx -t failed while applying WAF rules; configuration rolled back.${CEND}" >&2
+    [ -n "${nginx_test_out}" ] && printf '%s\n' "${nginx_test_out}" >&2
     return 1
   fi
 
@@ -685,6 +765,8 @@ QILNMP_waf_apply() {
   if ! QILNMP_waf_render_fail2ban; then
     [ -f "${backup_dir}/qilnmp-nginx-waf.jail" ] && cp -a "${backup_dir}/qilnmp-nginx-waf.jail" "${jail_file}" || rm -f "${jail_file}"
     [ -f "${backup_dir}/qilnmp-nginx-waf.filter" ] && cp -a "${backup_dir}/qilnmp-nginx-waf.filter" "${filter_file}" || rm -f "${filter_file}"
+    QILNMP_waf_rollback_nginx "${backup_dir}" "${main_conf}" "${http_conf}" "${server_conf}" "${vhost_dir}"
+    QILNMP_security_reload_nginx >/dev/null 2>&1 || true
     return 1
   fi
   QILNMP_waf_save_conf

@@ -6,12 +6,15 @@ import configparser
 import datetime
 import glob
 import gzip
+import io
 import ipaddress
 import json
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
+import tarfile
 import threading
 import time
 import urllib.error
@@ -45,10 +48,22 @@ class AuthGuard:
         self._fails: Dict[str, List[float]] = {}
         self._locked_until: Dict[str, float] = {}
         self._probe_hits: Dict[str, List[float]] = {}
+        self._last_prune: float = 0.0
+
+    def _prune_locked(self, now: float) -> None:
+        if (now - self._last_prune) < 60.0 and max(len(self._fails), len(self._locked_until), len(self._probe_hits)) < 512:
+            return
+        self._last_prune = now
+        self._locked_until = {k: v for k, v in self._locked_until.items() if v > now}
+        self._fails = {k: [t for t in v if now - t <= self.window_sec] for k, v in self._fails.items()}
+        self._fails = {k: v for k, v in self._fails.items() if v}
+        self._probe_hits = {k: [t for t in v if now - t <= 60.0] for k, v in self._probe_hits.items()}
+        self._probe_hits = {k: v for k, v in self._probe_hits.items() if v}
 
     def is_locked(self, ip: str) -> Tuple[bool, int]:
         now = time.time()
         with self._lock:
+            self._prune_locked(now)
             until = self._locked_until.get(ip, 0.0)
             if until > now:
                 return True, int(until - now)
@@ -60,6 +75,7 @@ class AuthGuard:
         now = time.time()
         self._write_log("AUTH_FAIL", ip, reason)
         with self._lock:
+            self._prune_locked(now)
             hits = [t for t in self._fails.get(ip, []) if now - t <= self.window_sec]
             hits.append(now)
             self._fails[ip] = hits
@@ -79,9 +95,13 @@ class AuthGuard:
         """Log suspicious non-entry probing while ignoring benign browser defaults."""
         if path in ("/favicon.ico", "/robots.txt", "/apple-touch-icon.png"):
             return
+        # Ignore stale browser tab static asset fetches after an entry path reset
+        if re.match(r"^/qsec_[^/]+/static/", path):
+            return
         now = time.time()
         should_log = False
         with self._lock:
+            self._prune_locked(now)
             hits = [t for t in self._probe_hits.get(ip, []) if now - t <= 60]
             hits.append(now)
             self._probe_hits[ip] = hits
@@ -118,6 +138,8 @@ class SecurityOps:
         self.panel_conf_path = panel_conf_path
         self.script_path = os.path.join(qilnmp_dir, "security.sh")
         self._mutate_lock = threading.Lock()
+        self._sec_stats_lock = threading.Lock()
+        self._sec_stats_cache: Optional[Tuple[Tuple[Any, ...], float, Dict[str, Any]]] = None
         cache_dir = os.path.dirname(panel_conf_path) or "/etc/qilnmp-security"
         self.ip_lookup = IpLookupService(cache_path=os.path.join(cache_dir, "ip_lookup_cache.json"))
 
@@ -154,7 +176,16 @@ class SecurityOps:
         except json.JSONDecodeError as exc:
             raise SecurityCliError(f"状态 JSON 解析失败: {exc}") from exc
         if isinstance(payload, dict):
-            payload["resources"] = self.get_server_resources()
+            try:
+                payload["resources"] = self.get_server_resources()
+            except Exception:
+                payload["resources"] = {"supported": False}
+            waf_log_p = str((payload.get("waf") or {}).get("log_path") or "").strip()
+            waf_paths = [waf_log_p + ".1", waf_log_p] if waf_log_p else None
+            try:
+                payload["security_stats"] = self.get_security_stats(waf_log_paths=waf_paths)
+            except Exception:
+                payload["security_stats"] = {"stub_status": {"available": False}}
         return payload
 
     def get_server_resources(
@@ -382,6 +413,56 @@ class SecurityOps:
         with self._mutate_lock:
             return self._run_cli([flag, target], timeout=60)
 
+    def ban_cidr(self, cidr: str, note: str = "") -> str:
+        args = ["--cidr-ban", cidr]
+        if note:
+            args.extend(["--cidr-note", note])
+        with self._mutate_lock:
+            return self._run_cli(args, timeout=60)
+
+    def unban_cidr(self, cidr: str) -> str:
+        with self._mutate_lock:
+            return self._run_cli(["--cidr-unban", cidr], timeout=60)
+
+    def sync_cidr_bans(self) -> str:
+        with self._mutate_lock:
+            return self._run_cli(["--cidr-sync"], timeout=60)
+
+    def set_stealth_mode(self, enabled: bool) -> str:
+        action = "on" if enabled else "off"
+        with self._mutate_lock:
+            return self._run_cli(["--stealth", action], timeout=60)
+
+    def set_sshd_f2b(self, enabled: bool) -> str:
+        action = "on" if enabled else "off"
+        with self._mutate_lock:
+            return self._run_cli(["--sshd-f2b", action], timeout=90)
+
+    def build_config_export_tar_bytes(self, sec_root: Optional[str] = None) -> bytes:
+        """Build an in-memory .tar.gz archive of security rules excluding panel secrets/sessions."""
+        root_dir = sec_root or os.path.dirname(self.panel_conf_path) or "/etc/qilnmp-security"
+        if not os.path.isdir(root_dir):
+            raise SecurityCliError(f"未找到安全配置目录: {root_dir}")
+        exclude_prefixes = ("panel.", "panel_", "backups", "waf_backups", "tamper_backups", "ip_lookup_cache")
+        buf = io.BytesIO()
+        count = 0
+        with tarfile.open(fileobj=buf, mode="w:gz") as tar:
+            for cur, dirs, files in os.walk(root_dir):
+                rel_cur = os.path.relpath(cur, root_dir)
+                dirs[:] = sorted(d for d in dirs if not d.startswith(exclude_prefixes))
+                for fn in sorted(files):
+                    if fn.startswith(exclude_prefixes):
+                        continue
+                    full = os.path.join(cur, fn)
+                    if not os.path.isfile(full):
+                        continue
+                    arc = fn if rel_cur == "." else os.path.join(rel_cur, fn)
+                    tar.add(full, arcname=arc)
+                    count += 1
+        if count == 0:
+            raise SecurityCliError("当前尚未保存任何可导出的安全规则配置")
+        return buf.getvalue()
+
     def set_tamper_dirs(self, dirs_csv: str) -> str:
         with self._mutate_lock:
             return self._run_cli(["--tamper-dirs", dirs_csv], timeout=60)
@@ -420,6 +501,10 @@ class SecurityOps:
             "--rule-bantime", str(rule["bantime"]),
             "--rule-ignore-bots", rule["ignore_bots"],
             "--rule-ban-mode", rule["ban_mode"],
+            "--rule-referer-mode", str(rule.get("referer_mode") or "any"),
+            "--rule-referer", str(rule.get("referer_patterns") or ""),
+            "--rule-ua", str(rule.get("ua_patterns") or ""),
+            "--rule-exclude-paths", str(rule.get("exclude_paths") or ""),
         ]
         with self._mutate_lock:
             return self._run_cli(args, timeout=180)
@@ -605,6 +690,39 @@ class SecurityOps:
 
     def schedule_delayed_cli(self, args: List[str], delay_sec: float = 0.8) -> None:
         """Run a panel lifecycle command slightly after HTTP response flushes."""
+        delay = max(0.2, float(delay_sec))
+        systemd_run = shutil.which("systemd-run")
+        if systemd_run and os.path.isdir("/run/systemd/system"):
+            unit_name = f"qilnmp-sec-panel-op-{int(time.time() * 1000)}-{os.getpid()}"
+            cmd = [
+                systemd_run,
+                "--quiet",
+                "--no-block",
+                f"--unit={unit_name}",
+                "--setenv=PATH=/sbin:/bin:/usr/sbin:/usr/bin:/usr/local/sbin:/usr/local/bin",
+                "/bin/bash",
+                "-c",
+                'sleep "$1"; cd "$2" || exit 1; shift 2; exec "$@"',
+                "_",
+                f"{delay:.2f}",
+                self.qilnmp_dir,
+                "bash",
+                self.script_path,
+            ] + list(args)
+            try:
+                proc = subprocess.run(
+                    cmd,
+                    cwd=self.qilnmp_dir,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    shell=False,
+                )
+                if proc.returncode == 0:
+                    return
+            except Exception:
+                pass
+
         def _worker() -> None:
             try:
                 with self._mutate_lock:
@@ -612,7 +730,7 @@ class SecurityOps:
             except Exception:
                 pass
 
-        t = threading.Timer(delay_sec, _worker)
+        t = threading.Timer(delay, _worker)
         t.daemon = False
         t.start()
 
@@ -1134,6 +1252,152 @@ class SecurityOps:
             "top_uas": [{"ua": ua_s, "count": cnt} for ua_s, cnt in ua_counts.most_common(8)],
         }
 
+    def get_security_stats(
+        self,
+        waf_log_paths: Optional[List[str]] = None,
+        f2b_log_paths: Optional[List[str]] = None,
+        stub_status_url: str = "http://127.0.0.1/nginx_status",
+        now_dt: Optional[datetime.datetime] = None,
+    ) -> Dict[str, Any]:
+        """Collect lightweight attack counts, 24h WAF/Fail2ban trend, and Nginx stub_status counters."""
+        stub: Dict[str, Any] = {
+            "available": False,
+            "active": 0,
+            "requests": 0,
+            "reading": 0,
+            "writing": 0,
+            "waiting": 0,
+        }
+        if stub_status_url:
+            try:
+                req = urllib.request.Request(stub_status_url, headers={"User-Agent": "QILNMP-Panel/1.0"})
+                with urllib.request.urlopen(req, timeout=0.5) as resp:
+                    if resp.status == 200:
+                        body = resp.read(2048).decode("utf-8", errors="replace")
+                        m_act = re.search(r"Active connections:\s*(\d+)", body)
+                        m_req = re.search(r"^\s*(\d+)\s+(\d+)\s+(\d+)\s*$", body, re.M)
+                        m_rw = re.search(r"Reading:\s*(\d+)\s+Writing:\s*(\d+)\s+Waiting:\s*(\d+)", body)
+                        if m_act and m_req:
+                            stub = {
+                                "available": True,
+                                "active": int(m_act.group(1)),
+                                "requests": int(m_req.group(3)),
+                                "reading": int(m_rw.group(1)) if m_rw else 0,
+                                "writing": int(m_rw.group(2)) if m_rw else 0,
+                                "waiting": int(m_rw.group(3)) if m_rw else 0,
+                            }
+            except Exception:
+                # 兼容 Nginx 444 断连 (RemoteDisconnected/HTTPException) 或本地 stub_status 未开启
+                pass
+
+        now = now_dt or datetime.datetime.now()
+        cur_hour = now.replace(minute=0, second=0, microsecond=0)
+        slot_keys = [(cur_hour - datetime.timedelta(hours=23 - idx)).strftime("%Y-%m-%d %H") for idx in range(24)]
+        slot_index = {k: i for i, k in enumerate(slot_keys)}
+        labels = [k[-2:] + ":00" for k in slot_keys]
+
+        waf_series = [0] * 24
+        f2b_series = [0] * 24
+        today_str = now.strftime("%Y-%m-%d")
+        yest_str = (now - datetime.timedelta(days=1)).strftime("%Y-%m-%d")
+
+        today_waf_blocks = 0
+        today_waf_observes = 0
+        yest_waf_blocks = 0
+        today_f2b_bans = 0
+        yest_f2b_bans = 0
+
+        if waf_log_paths is None:
+            wdir = self._wwwlogs_dir() or "/data/wwwlogs"
+            waf_files = [os.path.join(wdir, "qilnmp_waf.log.1"), os.path.join(wdir, "qilnmp_waf.log")]
+        else:
+            waf_files = list(waf_log_paths)
+
+        if f2b_log_paths is None:
+            f2b_files = _discover_plain_fail2ban_logs()
+        else:
+            f2b_files = list(f2b_log_paths)
+
+        log_sig: List[Tuple[str, int, int]] = []
+        for fp_p in waf_files + f2b_files:
+            if fp_p and os.path.isfile(fp_p):
+                try:
+                    st_f = os.stat(fp_p)
+                    log_sig.append((fp_p, int(st_f.st_size), int(getattr(st_f, "st_mtime_ns", int(st_f.st_mtime)))))
+                except OSError:
+                    pass
+
+        cache_key = (tuple(waf_files), tuple(f2b_files), cur_hour.strftime("%Y-%m-%d %H"), tuple(log_sig))
+        mono_now = time.monotonic()
+        with self._sec_stats_lock:
+            cached = self._sec_stats_cache
+            if cached and cached[0] == cache_key and (mono_now - cached[1]) < 3.0 and now_dt is None:
+                res_copy = dict(cached[2])
+                res_copy["stub_status"] = stub
+                return res_copy
+
+        months = {
+            "Jan": "01", "Feb": "02", "Mar": "03", "Apr": "04",
+            "May": "05", "Jun": "06", "Jul": "07", "Aug": "08",
+            "Sep": "09", "Oct": "10", "Nov": "11", "Dec": "12",
+        }
+        waf_ts_rx = re.compile(r"\[(\d{2})/([A-Za-z]{3})/(\d{4}):(\d{2}):\d{2}:\d{2}")
+        for wf in waf_files:
+            if not wf or not os.path.isfile(wf):
+                continue
+            for ln in _read_tail_lines(wf, max_bytes=2097152):
+                m_t = waf_ts_rx.search(ln)
+                if not m_t:
+                    continue
+                dd, mon_s, yyyy, hh = m_t.groups()
+                mm = months.get(mon_s)
+                if not mm:
+                    continue
+                day_key = f"{yyyy}-{mm}-{dd}"
+                hr_key = f"{day_key} {hh}"
+                is_observe = 'waf_mode="observe"' in ln
+                if hr_key in slot_index:
+                    waf_series[slot_index[hr_key]] += 1
+                if day_key == today_str:
+                    if is_observe:
+                        today_waf_observes += 1
+                    else:
+                        today_waf_blocks += 1
+                elif day_key == yest_str and not is_observe:
+                    yest_waf_blocks += 1
+
+        for ff in f2b_files:
+            if not ff or not os.path.isfile(ff):
+                continue
+            for day_key, hh in _scan_fail2ban_bans_since(ff, yest_str):
+                hr_key = f"{day_key} {hh}"
+                if hr_key in slot_index:
+                    f2b_series[slot_index[hr_key]] += 1
+                if day_key == today_str:
+                    today_f2b_bans += 1
+                elif day_key == yest_str:
+                    yest_f2b_bans += 1
+
+        result_payload = {
+            "stub_status": stub,
+            "today_waf_blocks": today_waf_blocks,
+            "today_waf_observes": today_waf_observes,
+            "today_f2b_bans": today_f2b_bans,
+            "today_total": today_waf_blocks + today_f2b_bans,
+            "yesterday_total": yest_waf_blocks + yest_f2b_bans,
+            "trend_24h": {
+                "labels": labels,
+                "waf_hits": waf_series,
+                "f2b_bans": f2b_series,
+                "total_waf_24h": sum(waf_series),
+                "total_f2b_24h": sum(f2b_series),
+            },
+        }
+        if now_dt is None:
+            with self._sec_stats_lock:
+                self._sec_stats_cache = (cache_key, time.monotonic(), result_payload)
+        return result_payload
+
 
 def _norm_ip(raw_ip: str) -> str:
     s = (raw_ip or "").strip()
@@ -1191,7 +1455,13 @@ def _query_fail2ban_db_ip(db_path: str, norm_ip: str) -> Dict[str, Any]:
         if has_data:
             sel_cols.append("data")
 
-        rows = cur.execute(f"SELECT {', '.join(sel_cols)} FROM {tbl} ORDER BY timeofban ASC").fetchall()
+        rows = cur.execute(
+            f"SELECT {', '.join(sel_cols)} FROM {tbl} WHERE ip = ? ORDER BY timeofban ASC",
+            (norm_ip,),
+        ).fetchall()
+        if not rows and ":" in norm_ip:
+            # Fallback scan if an IPv6 address was stored in non-canonical text form
+            rows = cur.execute(f"SELECT {', '.join(sel_cols)} FROM {tbl} ORDER BY timeofban ASC").fetchall()
         for row in rows:
             jail_val = str(row[0] or "").strip()
             row_ip = _norm_ip(str(row[1] or ""))
@@ -1342,12 +1612,120 @@ def _read_log_lines_auto(path: str, max_bytes: int = 3145728) -> List[str]:
         return []
     if path.endswith(".gz"):
         try:
+            # Stream compressed chunks and keep only the newest trailing ~max_bytes lines
+            tail_chunks: collections.deque = collections.deque()
+            total_len = 0
             with gzip.open(path, "rb") as fp:
-                raw = fp.read(max_bytes)
+                while True:
+                    chunk = fp.read(65536)
+                    if not chunk:
+                        break
+                    tail_chunks.append(chunk)
+                    total_len += len(chunk)
+                    while total_len - len(tail_chunks[0]) > max_bytes:
+                        total_len -= len(tail_chunks[0])
+                        tail_chunks.popleft()
+            raw = b"".join(tail_chunks)
+            if len(raw) > max_bytes:
+                raw = raw[-max_bytes:]
+                nl_pos = raw.find(b"\n")
+                if nl_pos != -1:
+                    raw = raw[nl_pos + 1:]
             return raw.decode("utf-8", errors="replace").splitlines()
         except OSError:
             return []
     return _read_tail_lines(path, max_bytes=max_bytes)
+
+
+_F2B_DAY_LINE_RE = re.compile(rb"^(\d{4}-\d{2}-\d{2})\b")
+_F2B_BAN_BYTES_RE = re.compile(rb"^(\d{4}-\d{2}-\d{2})\s+(\d{2}):\d{2}:\d{2}.*?NOTICE\s+\[[^\]]+\]\s+Ban\s+\S+")
+
+
+def _discover_plain_fail2ban_logs(base_path: str = "/var/log/fail2ban.log") -> List[str]:
+    """Return most recent plain rotated Fail2ban log (supporting .1 and dateext) + active log."""
+    rotated: List[Tuple[float, str]] = []
+    for candidate in glob.glob(base_path + "*"):
+        if candidate == base_path or candidate.endswith((".gz", ".xz", ".bz2", ".zst")):
+            continue
+        if os.path.isfile(candidate):
+            try:
+                rotated.append((os.path.getmtime(candidate), candidate))
+            except OSError:
+                pass
+    rotated.sort(key=lambda item: item[0], reverse=True)
+    paths: List[str] = []
+    if rotated:
+        paths.append(rotated[0][1])
+    if os.path.isfile(base_path):
+        paths.append(base_path)
+    return paths
+
+
+def _scan_fail2ban_bans_since(
+    path: str,
+    min_day: str,
+    max_scan_bytes: int = 67108864,
+    max_seconds: float = 1.5,
+) -> List[Tuple[str, str]]:
+    """Binary-seek near min_day and stream-match Ban lines with strict memory & time bounds."""
+    if not path or not os.path.isfile(path) or not min_day:
+        return []
+    min_day_b = min_day.encode("ascii", errors="ignore")
+    results: List[Tuple[str, str]] = []
+    started = time.monotonic()
+
+    try:
+        with open(path, "rb") as fp:
+            fp.seek(0, os.SEEK_END)
+            file_sz = fp.tell()
+            if file_sz <= 0:
+                return []
+
+            start_offset = 0
+            if file_sz > 2097152:
+                lo, hi = 0, file_sz
+                for _ in range(22):
+                    if hi - lo <= 65536:
+                        break
+                    mid = (lo + hi) // 2
+                    fp.seek(mid, os.SEEK_SET)
+                    if mid > 0:
+                        fp.readline()
+                    found_day = None
+                    for _step in range(32):
+                        raw = fp.readline()
+                        if not raw:
+                            break
+                        m_d = _F2B_DAY_LINE_RE.match(raw)
+                        if m_d:
+                            found_day = m_d.group(1)
+                            break
+                    if found_day is None:
+                        hi = mid
+                    elif found_day < min_day_b:
+                        lo = fp.tell()
+                    else:
+                        hi = mid
+                start_offset = max(0, lo - 65536)
+
+            if file_sz - start_offset > max_scan_bytes:
+                start_offset = max(0, file_sz - max_scan_bytes)
+
+            fp.seek(start_offset, os.SEEK_SET)
+            if start_offset > 0:
+                fp.readline()
+
+            for idx, raw_ln in enumerate(fp):
+                if (idx & 4095) == 4095 and (time.monotonic() - started) > max_seconds:
+                    break
+                if b" Ban " not in raw_ln:
+                    continue
+                m_f = _F2B_BAN_BYTES_RE.match(raw_ln)
+                if m_f:
+                    results.append((m_f.group(1).decode("ascii"), m_f.group(2).decode("ascii")))
+    except OSError:
+        return results
+    return results
 
 
 def _read_tail_lines(path: str, max_bytes: int = 1048576) -> List[str]:
@@ -1594,6 +1972,14 @@ def _format_geo_summary(country: str, region: str, city: str, isp: str, org: str
     return f"{loc_str} | {net_str}" if net_str else loc_str
 
 
+_TAIL_TS_RE = re.compile(r"\[(\d{2})/([A-Za-z]{3})/(\d{4}):(\d{2}):(\d{2}):(\d{2})")
+_TAIL_MONTHS = {
+    "Jan": "01", "Feb": "02", "Mar": "03", "Apr": "04",
+    "May": "05", "Jun": "06", "Jul": "07", "Aug": "08",
+    "Sep": "09", "Oct": "10", "Nov": "11", "Dec": "12",
+}
+
+
 def _tail_matching_lines(
     paths: List[str],
     predicate,
@@ -1603,10 +1989,35 @@ def _tail_matching_lines(
     max_bytes_per_file: int = 524288,
 ) -> List[str]:
     """Read up to the last max_bytes_per_file from each file without loading huge logs into memory."""
-    collected: collections.deque = collections.deque(maxlen=limit)
-    for path in paths:
-        if not path or not os.path.isfile(path):
-            continue
+    valid_paths = [p for p in paths if p and os.path.isfile(p)]
+    if len(valid_paths) <= 1:
+        collected: collections.deque = collections.deque(maxlen=limit)
+        for path in valid_paths:
+            try:
+                with open(path, "rb") as fp:
+                    fp.seek(0, os.SEEK_END)
+                    size = fp.tell()
+                    offset = max(0, size - max_bytes_per_file)
+                    fp.seek(offset, os.SEEK_SET)
+                    raw = fp.read()
+            except OSError:
+                continue
+            text = raw.decode("utf-8", errors="replace")
+            raw_lines = text.splitlines()
+            if offset > 0 and raw_lines:
+                raw_lines = raw_lines[1:]
+            base = os.path.basename(path)
+            for ln in raw_lines:
+                if not predicate(ln):
+                    continue
+                entry = f"[{base}] {ln}" if prefix_filename else ln
+                if query_lower and query_lower not in entry.lower():
+                    continue
+                collected.append(entry)
+        return list(reversed(collected))
+
+    merged: List[Tuple[str, int, int, str]] = []
+    for f_idx, path in enumerate(valid_paths):
         try:
             with open(path, "rb") as fp:
                 fp.seek(0, os.SEEK_END)
@@ -1619,14 +2030,22 @@ def _tail_matching_lines(
         text = raw.decode("utf-8", errors="replace")
         raw_lines = text.splitlines()
         if offset > 0 and raw_lines:
-            # Drop potentially partial first line when seeking mid-file.
             raw_lines = raw_lines[1:]
         base = os.path.basename(path)
-        for ln in raw_lines:
+        per_file: collections.deque = collections.deque(maxlen=limit)
+        for l_idx, ln in enumerate(raw_lines):
             if not predicate(ln):
                 continue
             entry = f"[{base}] {ln}" if prefix_filename else ln
             if query_lower and query_lower not in entry.lower():
                 continue
-            collected.append(entry)
-    return list(reversed(collected))
+            m_ts = _TAIL_TS_RE.search(ln)
+            ts_key = ""
+            if m_ts:
+                dd, mon_s, yyyy, hh, mi, ss = m_ts.groups()
+                mm = _TAIL_MONTHS.get(mon_s, "00")
+                ts_key = f"{yyyy}-{mm}-{dd} {hh}:{mi}:{ss}"
+            per_file.append((ts_key, f_idx, l_idx, entry))
+        merged.extend(per_file)
+    merged.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return [item[3] for item in merged[:limit]]

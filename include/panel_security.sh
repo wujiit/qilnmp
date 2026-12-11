@@ -252,14 +252,18 @@ QILNMP_panel_sync_fail2ban() {
 }
 
 QILNMP_panel_cancel_timer() {
+  if [ "${QILNMP_PANEL_FROM_TIMER:-0}" != "1" ] && command -v systemctl >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+    systemctl stop qilnmp-sec-panel-timer.service >/dev/null 2>&1 || true
+    systemctl reset-failed qilnmp-sec-panel-timer.service >/dev/null 2>&1 || true
+  fi
   if [ -f "${QILNMP_PANEL_TIMER_PID_FILE}" ]; then
     local tpid
     tpid=$(cat "${QILNMP_PANEL_TIMER_PID_FILE}" 2>/dev/null)
     if [ -n "${tpid}" ] && [ "${tpid}" != "$$" ] && [ "${tpid}" != "${PPID:-0}" ]; then
       kill -9 "${tpid}" >/dev/null 2>&1 || true
     fi
-    rm -f "${QILNMP_PANEL_TIMER_PID_FILE}" "${QILNMP_PANEL_TIMER_INFO_FILE}"
   fi
+  rm -f "${QILNMP_PANEL_TIMER_PID_FILE}" "${QILNMP_PANEL_TIMER_INFO_FILE}"
 }
 
 QILNMP_panel_is_running() {
@@ -300,9 +304,16 @@ QILNMP_panel_stop_process_only() {
     systemctl stop "${QILNMP_PANEL_SERVICE_NAME}" >/dev/null 2>&1 || true
   fi
   if [ -f "${QILNMP_PANEL_PID_FILE}" ]; then
-    local pid
+    local pid i
     pid=$(cat "${QILNMP_PANEL_PID_FILE}" 2>/dev/null)
-    [ -n "${pid}" ] && kill "${pid}" >/dev/null 2>&1 || true
+    if [ -n "${pid}" ] && kill -0 "${pid}" >/dev/null 2>&1; then
+      kill "${pid}" >/dev/null 2>&1 || true
+      for i in $(seq 1 30); do
+        kill -0 "${pid}" >/dev/null 2>&1 || break
+        sleep 0.1
+      done
+      kill -0 "${pid}" >/dev/null 2>&1 && kill -9 "${pid}" >/dev/null 2>&1 || true
+    fi
     rm -f "${QILNMP_PANEL_PID_FILE}"
   fi
 }
@@ -446,11 +457,18 @@ QILNMP_panel_enable() {
   QILNMP_panel_save_conf
 
   QILNMP_panel_cancel_timer
-  QILNMP_panel_start_service || return 1
+  if command -v systemctl >/dev/null 2>&1 && [ -d /etc/systemd/system ]; then
+    QILNMP_panel_write_systemd_unit || return 1
+    if [[ "${minutes}" =~ ^[0-9]+$ ]] && [ "${minutes}" -gt 0 ]; then
+      systemctl disable "${QILNMP_PANEL_SERVICE_NAME}" >/dev/null 2>&1 || true
+    else
+      systemctl enable "${QILNMP_PANEL_SERVICE_NAME}" >/dev/null 2>&1 || true
+    fi
+  fi
   QILNMP_panel_sync_fail2ban "enabled" || true
 
   if [[ "${minutes}" =~ ^[0-9]+$ ]] && [ "${minutes}" -gt 0 ]; then
-    local start_ts expire_ts
+    local start_ts expire_ts timer_started=0
     start_ts=$(date +%s)
     expire_ts=$((start_ts + minutes * 60))
     cat > "${QILNMP_PANEL_TIMER_INFO_FILE}" << EOF
@@ -458,24 +476,37 @@ MINUTES='${minutes}'
 START_TS='${start_ts}'
 EXPIRE_TS='${expire_ts}'
 EOF
-    (
-      sleep $((minutes * 60))
-      "${oneinstack_dir}/security.sh" --panel-disable >/dev/null 2>&1
-      QILNMP_security_audit "Web 安全面板临时开启 (${minutes} 分钟) 到期，已自动关闭"
-      rm -f "${QILNMP_PANEL_TIMER_PID_FILE}" "${QILNMP_PANEL_TIMER_INFO_FILE}"
-    ) >/dev/null 2>&1 &
-    echo $! > "${QILNMP_PANEL_TIMER_PID_FILE}"
+    if command -v systemd-run >/dev/null 2>&1 && [ -d /run/systemd/system ]; then
+      systemctl stop qilnmp-sec-panel-timer.service >/dev/null 2>&1 || true
+      systemctl reset-failed qilnmp-sec-panel-timer.service >/dev/null 2>&1 || true
+      if systemd-run --quiet --no-block --unit="qilnmp-sec-panel-timer" \
+        /bin/bash -c 'sleep "$1"; export QILNMP_PANEL_FROM_TIMER=1; "$2/security.sh" --panel-disable >/dev/null 2>&1; rm -f "$3" "$4"' \
+        _ "$((minutes * 60))" "${oneinstack_dir}" "${QILNMP_PANEL_TIMER_PID_FILE}" "${QILNMP_PANEL_TIMER_INFO_FILE}" >/dev/null 2>&1; then
+        timer_started=1
+      fi
+    fi
+    if [ "${timer_started}" != "1" ]; then
+      (
+        sleep $((minutes * 60))
+        QILNMP_PANEL_FROM_TIMER=1 "${oneinstack_dir}/security.sh" --panel-disable >/dev/null 2>&1
+        rm -f "${QILNMP_PANEL_TIMER_PID_FILE}" "${QILNMP_PANEL_TIMER_INFO_FILE}"
+      ) >/dev/null 2>&1 &
+      echo $! > "${QILNMP_PANEL_TIMER_PID_FILE}"
+    fi
     QILNMP_security_audit "临时开启 Web 安全面板 (${minutes} 分钟, 端口 ${PANEL_PORT})"
   else
     QILNMP_security_audit "开启 Web 安全面板 (监听 ${PANEL_BIND}:${PANEL_PORT})"
   fi
 
+  QILNMP_panel_start_service || return 1
   QILNMP_panel_print_access_info "${plain_pw}"
 }
 
 QILNMP_panel_disable() {
   QILNMP_panel_cancel_timer
-  QILNMP_panel_stop_process_only
+  if command -v systemctl >/dev/null 2>&1 && [ -f "${QILNMP_PANEL_UNIT_FILE}" ]; then
+    systemctl disable "${QILNMP_PANEL_SERVICE_NAME}" >/dev/null 2>&1 || true
+  fi
 
   if QILNMP_panel_is_installed; then
     QILNMP_panel_load_conf
@@ -484,7 +515,12 @@ QILNMP_panel_disable() {
   fi
 
   QILNMP_panel_sync_fail2ban "disabled" || true
-  QILNMP_security_audit "关闭 Web 安全面板服务（底层防 CC/防篡改继续生效）"
+  if [ "${QILNMP_PANEL_FROM_TIMER:-0}" == "1" ]; then
+    QILNMP_security_audit "Web 安全面板临时开启到期，已自动关闭"
+  else
+    QILNMP_security_audit "关闭 Web 安全面板服务（底层防 CC/防篡改继续生效）"
+  fi
+  QILNMP_panel_stop_process_only
   echo "${CSUCCESS}Web 安全面板已关闭。服务器底层防 CC 与防篡改保护仍保持运行。${CEND}"
 }
 
@@ -548,10 +584,10 @@ QILNMP_panel_set_bind() {
   QILNMP_panel_load_conf
   PANEL_BIND="${target_bind}"
   QILNMP_panel_save_conf
+  QILNMP_security_audit "修改 Web 安全面板监听地址为: ${target_bind}"
   if [ "${PANEL_ENABLED}" == "1" ] || QILNMP_panel_is_running; then
     QILNMP_panel_start_service || return 1
   fi
-  QILNMP_security_audit "修改 Web 安全面板监听地址为: ${target_bind}"
   QILNMP_panel_print_access_info
 }
 
@@ -576,10 +612,12 @@ QILNMP_panel_set_port() {
     PANEL_PORT="${new_port}"
     QILNMP_panel_save_conf
     if [ "${PANEL_ENABLED}" == "1" ] || QILNMP_panel_is_running; then
-      QILNMP_panel_start_service || return 1
       QILNMP_panel_sync_fail2ban "enabled" || true
     fi
     QILNMP_security_audit "修改 Web 安全面板端口为: ${new_port}"
+    if [ "${PANEL_ENABLED}" == "1" ] || QILNMP_panel_is_running; then
+      QILNMP_panel_start_service || return 1
+    fi
   fi
   QILNMP_panel_print_access_info
 }
